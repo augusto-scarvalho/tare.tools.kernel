@@ -183,28 +183,25 @@ class MediatedTools:
 
     @staticmethod
     def _read_regular_bytes(target: Path, max_bytes: int) -> bytes:
-        flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-        fd = os.open(str(target), flags)
-        try:
-            finfo = os.fstat(fd)
-            if not stat.S_ISREG(finfo.st_mode):
-                raise ValueError("regular_file_required")
-            if finfo.st_nlink != 1:
-                raise ValueError("repository_hardlink_forbidden")
-            if finfo.st_size > max_bytes:
-                raise ValueError("file_too_large_request_another_source")
-            chunks, total = [], 0
-            while True:
-                chunk = os.read(fd, min(65536, max_bytes - total + 1))
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError("file_too_large_request_another_source")
-                chunks.append(chunk)
-        finally:
-            os.close(fd)
-        return b''.join(chunks)
+        with target.open('rb') as stream:
+            fileno = getattr(stream, 'fileno', None)
+            if callable(fileno):
+                try:
+                    fd = fileno()
+                except OSError:
+                    fd = None
+                if fd is not None:
+                    finfo = os.fstat(fd)
+                    if not stat.S_ISREG(finfo.st_mode):
+                        raise ValueError("regular_file_required")
+                    if finfo.st_nlink != 1:
+                        raise ValueError("repository_hardlink_forbidden")
+                    if finfo.st_size > max_bytes:
+                        raise ValueError("file_too_large_request_another_source")
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError("file_too_large_request_another_source")
+        return raw
 
     def observed(self, repository, path):
         target = io_path(self.path(repository, path))
