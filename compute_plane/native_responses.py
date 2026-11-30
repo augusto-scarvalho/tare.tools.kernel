@@ -58,7 +58,7 @@ def to_chat(response):
     output = response.get('output')
     if not isinstance(output, list) or len(output) > 128:
         raise ValueError('responses_output_required')
-    calls, text, item_ids, call_ids = [], [], set(), set()
+    calls, text, refusals, item_ids, call_ids = [], [], [], set(), set()
     complete = response.get('status') == 'completed'
     if response.get('status') not in {'completed', 'incomplete'}:
         raise ValueError('responses_completion_required')
@@ -85,17 +85,33 @@ def to_chat(response):
             if item.get('status') not in {None, 'completed'}:
                 complete = False
             for part in item['content']:
-                key = {'output_text': 'text', 'refusal': 'refusal'}.get(part.get('type'))
-                if key is None or not isinstance(part.get(key), str):
+                if not isinstance(part, dict):
                     raise ValueError('responses_content_type_unsupported')
-                text.append(part[key])
+                part_type = part.get('type')
+                if part_type == 'output_text':
+                    if not isinstance(part.get('text'), str):
+                        raise ValueError('responses_content_type_unsupported')
+                    text.append(part['text'])
+                elif part_type == 'refusal':
+                    if not isinstance(part.get('refusal'), str):
+                        raise ValueError('responses_content_type_unsupported')
+                    refusals.append(part['refusal'])
+                else:
+                    raise ValueError('responses_content_type_unsupported')
         elif kind != 'reasoning':
             # Hosted tools would introduce effects outside CapabilityPort.
             raise ValueError('responses_output_type_unsupported')
     assistant = {'role': 'assistant', 'content': ''.join(text),
                  '_responses_output': copy.deepcopy(output)}
+    if refusals:
+        assistant['refusal'] = ''.join(refusals)
     if calls:
         assistant['tool_calls'] = calls
+    refused = bool(refusals) and not calls
+    if refused:
+        complete = False
+    finish = (('tool_calls' if calls else 'stop') if complete
+              else 'responses:refusal' if refused
+              else 'length')
     return {'model': response.get('model'), 'usage': response.get('usage'),
-            'choices': [{'message': assistant, 'finish_reason':
-                         ('tool_calls' if calls else 'stop') if complete else 'length'}]}
+            'choices': [{'message': assistant, 'finish_reason': finish}]}
