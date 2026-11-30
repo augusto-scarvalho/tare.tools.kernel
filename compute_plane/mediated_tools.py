@@ -5,10 +5,12 @@ import os
 import json
 import math
 from pathlib import Path, PurePosixPath
+import stat
 import tempfile
 import hashlib
 import re
 
+from .file_confinement import check_link_free
 from .tool_hooks import ToolCall, ToolDecision, ToolGateResult, SpecGraphFirstGate, SpecGraphEditPolicy
 
 
@@ -101,6 +103,7 @@ class MediatedTools:
         self.before_effect = before_effect
         self.before_edit = before_edit
         self.command_mediation = command_mediation
+        self.file_confinement = None
         if any(value is not None for value in (process_factory, command_environment, command_seconds)):
             command_environment, command_seconds = validate_command_confinement(process_factory, command_environment, command_seconds)
         else:
@@ -154,20 +157,18 @@ class MediatedTools:
             raise ValueError("invalid_repository_path")
         path = root / name
         if proven is not None and path.parent in proven:
-            checked = io_path(path)
-            if checked.is_symlink() or getattr(checked, "is_junction", lambda: False)():
-                raise ValueError("repository_link_forbidden")
+            check_link_free(path, allow_missing=True, check_hardlink=not directory)
         else:
             if not path.resolve().is_relative_to(root):
                 raise ValueError("repository_path_escape")
             for item in (path, *path.parents):
                 if item == root.parent:
                     break
-                checked = io_path(item)
-                if checked.is_symlink() or getattr(checked, "is_junction", lambda: False)():
-                    raise ValueError("repository_link_forbidden")
+                check_link_free(item, allow_missing=True, check_hardlink=(item == path and not directory))
             if proven is not None:
                 proven.update(item for item in path.parents if item == root or item.is_relative_to(root))
+        if self.file_confinement is not None and self.file_confinement.is_denied(path):
+            raise ValueError("repository_path_denied")
         if write:
             if self.config["role"] != "implementer":
                 raise ValueError("role_cannot_edit")
@@ -180,13 +181,38 @@ class MediatedTools:
             raise ValueError("regular_file_required")
         return path
 
+    @staticmethod
+    def _read_regular_bytes(target: Path, max_bytes: int) -> bytes:
+        flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(str(target), flags)
+        try:
+            finfo = os.fstat(fd)
+            if not stat.S_ISREG(finfo.st_mode):
+                raise ValueError("regular_file_required")
+            if finfo.st_nlink != 1:
+                raise ValueError("repository_hardlink_forbidden")
+            if finfo.st_size > max_bytes:
+                raise ValueError("file_too_large_request_another_source")
+            chunks, total = [], 0
+            while True:
+                chunk = os.read(fd, min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError("file_too_large_request_another_source")
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+        return b''.join(chunks)
+
     def observed(self, repository, path):
         target = io_path(self.path(repository, path))
+        if self.file_confinement is not None:
+            return self.file_confinement.stat_sha256(repository, path, max_bytes=2 * 1024 * 1024)
         if not target.exists():
             return None
-        if target.stat().st_size > 2 * 1024 * 1024:
-            raise ValueError("file_too_large_request_another_source")
-        return hashlib.sha256(target.read_bytes()).hexdigest()
+        return hashlib.sha256(self._read_regular_bytes(target, 2 * 1024 * 1024)).hexdigest()
 
     def command(self, argv, root, *, timeout=None, gate=True, read_only=False, output_bytes=16384, partial_read=False,
                 verification=False, protected=False):
@@ -340,8 +366,14 @@ class MediatedTools:
             from .native_search import search
             return search(self, **args)
         if name == "list":
-            path = io_path(self.path(repo, args.get("path", "."), directory=True))
-            names = sorted(item.name + ("/" if item.is_dir() else "") for item in path.iterdir() if item.name != ".git")
+            rel_dir = args.get("path", ".")
+            path = io_path(self.path(repo, rel_dir, directory=True))
+            if self.file_confinement is not None:
+                return self.file_confinement.list_dir(repo, rel_dir)
+            names = sorted(
+                entry.name + ("/" if entry.is_dir(follow_symlinks=False) else "")
+                for entry in os.scandir(path) if entry.name != ".git"
+            )
             return {"entries": names[:200], "truncated": len(names) > 200}
         path = io_path(self.path(repo, args["path"], write=name in {"edit", "rename"}))
         if name == "read":
@@ -364,12 +396,14 @@ class MediatedTools:
                                  f'1 <= start <= end. Pages return at most {self._read_max_lines} lines; use next_start to continue.')
             requested_end = end
             end = min(end, start + self._read_max_lines - 1)
-            if not path.exists():
-                return {"exists": False, "sha256": None}
-            with path.open('rb') as stream:
-                raw = stream.read(MAX_READ_BYTES + 1)
-            if len(raw) > MAX_READ_BYTES:
-                raise ValueError('file_too_large_request_another_source')
+            if self.file_confinement is not None:
+                raw = self.file_confinement.read_file(repo, args["path"], max_bytes=MAX_READ_BYTES)
+                if raw is None:
+                    return {"exists": False, "sha256": None}
+            else:
+                if not path.exists():
+                    return {"exists": False, "sha256": None}
+                raw = self._read_regular_bytes(path, MAX_READ_BYTES)
             # Bind the returned lines and edit hash to the same observed bytes.
             sha = hashlib.sha256(raw).hexdigest()
             key = repo + ":" + args["path"]
@@ -462,62 +496,100 @@ class MediatedTools:
             target_pre = evaluate(ToolCall(self.config.get("host", "aider"), "PreToolUse", "write", {"file_path": args["target"]}, str(root)))
             if target_pre.decision is ToolDecision.DENY:
                 raise ValueError(target_pre.reason)
+        resulting_sha = None
+        target_sha = None
         if name == "edit" and not deleting:
-            old = path.read_bytes().decode("utf-8") if observed else ""
+            if observed:
+                raw_old = (self.file_confinement.read_file(repo, args["path"], max_bytes=2 * 1024 * 1024)
+                           if self.file_confinement is not None
+                           else self._read_regular_bytes(path, 2 * 1024 * 1024))
+                if raw_old is None or hashlib.sha256(raw_old).hexdigest() != observed:
+                    raise ValueError("source_changed_before_write")
+                old = raw_old.decode("utf-8")
+            else:
+                old = ""
             new = self.edited_text(old, args)
-            if len(new.encode()) > 2 * 1024 * 1024:
+            new_bytes = new.encode("utf-8")
+            if len(new_bytes) > 2 * 1024 * 1024:
                 raise ValueError("edited_file_too_large")
-            if self.observed(repo, args["path"]) != observed:
-                raise ValueError("source_changed_before_write")
-            self.before_effect()
-            if self.before_edit is not None:
-                self.before_edit(args, new, pre.additional_context, self.effects + 1)
-            temporary_parent = str(path.parent)
-            if os.name == 'nt' and not temporary_parent.startswith('\\\\?\\'):
-                # The source may fit MAX_PATH while its longer atomic-edit name
-                # does not. Use the native extended spelling for this already
-                # validated absolute directory, retaining same-directory replace.
-                temporary_parent = ('\\\\?\\UNC\\'+temporary_parent[2:] if temporary_parent.startswith('\\\\')
-                                    else '\\\\?\\'+temporary_parent)
-            Path(temporary_parent).mkdir(parents=True, exist_ok=True)
-            descriptor, temporary = tempfile.mkstemp(prefix=".tare-edit-", dir=temporary_parent)
-            try:
-                with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
-                    stream.write(new)
-                if path.exists():
-                    os.chmod(temporary, path.stat().st_mode)
-                if self.observed(repo, args['path']) != observed:
-                    raise ValueError('source_changed_before_replace')
-                os.replace(temporary, path)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
+            if self.file_confinement is not None:
+                self.before_effect()
+                if self.before_edit is not None:
+                    self.before_edit(args, new, pre.additional_context, self.effects + 1)
+                resulting_sha = self.file_confinement.write_file(
+                    repo, args["path"], expected_sha256=observed, content=new_bytes, max_bytes=2 * 1024 * 1024,
+                )
+            else:
+                if self.observed(repo, args["path"]) != observed:
+                    raise ValueError("source_changed_before_write")
+                self.before_effect()
+                if self.before_edit is not None:
+                    self.before_edit(args, new, pre.additional_context, self.effects + 1)
+                temporary_parent = str(path.parent)
+                if os.name == 'nt' and not temporary_parent.startswith('\\\\?\\'):
+                    # The source may fit MAX_PATH while its longer atomic-edit name
+                    # does not. Use the native extended spelling for this already
+                    # validated absolute directory, retaining same-directory replace.
+                    temporary_parent = ('\\\\?\\UNC\\'+temporary_parent[2:] if temporary_parent.startswith('\\\\')
+                                        else '\\\\?\\'+temporary_parent)
+                Path(temporary_parent).mkdir(parents=True, exist_ok=True)
+                descriptor, temporary = tempfile.mkstemp(prefix=".tare-edit-", dir=temporary_parent)
+                try:
+                    with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+                        stream.write(new)
+                    if path.exists():
+                        os.chmod(temporary, path.stat().st_mode)
+                    if self.observed(repo, args['path']) != observed:
+                        raise ValueError('source_changed_before_replace')
+                    os.replace(temporary, path)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
+                resulting_sha = self.observed(repo, args["path"])
         elif deleting:
-            if self.observed(repo, args['path']) != observed:
-                raise ValueError('source_changed_before_write')
-            self.before_effect()
-            if self.before_edit is not None:
-                self.before_edit(args, None, pre.additional_context, self.effects + 1)
-            if self.observed(repo, args['path']) != observed:
-                raise ValueError('source_changed_before_unlink')
-            path.unlink()
+            if self.file_confinement is not None:
+                self.before_effect()
+                if self.before_edit is not None:
+                    self.before_edit(args, None, pre.additional_context, self.effects + 1)
+                self.file_confinement.delete_file(
+                    repo, args["path"], expected_sha256=observed, max_bytes=2 * 1024 * 1024,
+                )
+            else:
+                if self.observed(repo, args['path']) != observed:
+                    raise ValueError('source_changed_before_write')
+                self.before_effect()
+                if self.before_edit is not None:
+                    self.before_edit(args, None, pre.additional_context, self.effects + 1)
+                if self.observed(repo, args['path']) != observed:
+                    raise ValueError('source_changed_before_unlink')
+                path.unlink()
+            resulting_sha = None
         elif name == "rename":
-            self.before_effect()
-            target.parent.mkdir(parents=True, exist_ok=True)
-            path.rename(target)
+            if self.file_confinement is not None:
+                self.before_effect()
+                target_sha = self.file_confinement.rename_file(
+                    repo, args["path"], expected_sha256=observed, dst_rel=args["target"], max_bytes=2 * 1024 * 1024,
+                )
+                resulting_sha = None
+            else:
+                self.before_effect()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                path.rename(target)
+                resulting_sha = self.observed(repo, args["path"])
+                target_sha = self.observed(repo, args["target"])
         else:
             raise ValueError("unknown_capability")
         self.effects += 1
         if deleting:
             self.reads.pop(repo + ':' + args['path'], None)
         self.verifications.clear()
-        self._source_hashes[repo + ':' + args['path']] = self.observed(repo, args['path'])
+        self._source_hashes[repo + ':' + args['path']] = resulting_sha
         self.written.add(repo + ":" + args["path"])
         if target is not None:
-            self._source_hashes[repo + ':' + args['target']] = self.observed(repo, args['target'])
+            self._source_hashes[repo + ':' + args['target']] = target_sha
             self.written.add(repo + ":" + args["target"])
             evaluate(ToolCall(self.config.get("host", "aider"), "PostToolUse", "write", {"file_path": args["target"]}, str(root)))
         post = evaluate(ToolCall(self.config.get("host", "aider"), "PostToolUse", "write", {"file_path": args["path"]}, str(root)))
-        return {"sha256": self.observed(repo, args["path"]), "pre_context": pre.additional_context,
+        return {"sha256": resulting_sha, "pre_context": pre.additional_context,
                 "post_context": post.additional_context, "effects": self.effects}
 
 
