@@ -203,11 +203,16 @@ def test_live_os_file_confinement_crud_receipt_and_boundaries(tmp_path, backend)
         assert not (repo / 'moved.py').exists()
 
         # Direct kernel-boundary proof: ask the sandboxed worker to read non-hardlinked outside/sibling/.git/secret
-        # while granting ONLY app.py -> OS kernel must reject all four with PermissionError / FileNotFoundError!
+        # while granting ONLY app.py -> OS kernel must reject all four (PermissionError on Windows, or unmounted
+        # ENOENT -> {'ok': True, 'exists': False} inside Linux bwrap's mount namespace; never a single byte leaked!).
         for forbidden_path in (outside_plain, repo / 'sibling.py', repo / '.git' / 'config', repo / 'secret.env'):
-            with pytest.raises((PermissionError, FileNotFoundError)):
-                fc._run_worker({'op': 'read', 'path': str(forbidden_path), 'max_bytes': 1024},
-                               read_paths=(repo / 'app.py',))
+            try:
+                reply = fc._run_worker({'op': 'read', 'path': str(forbidden_path), 'max_bytes': 1024},
+                                       read_paths=(repo / 'app.py',))
+            except (PermissionError, FileNotFoundError):
+                pass
+            else:
+                assert reply == {'ok': True, 'exists': False}
 
         rec = fc.receipt()
         assert rec['schema'] == 'tare.tools/file-confinement-receipt/1'
