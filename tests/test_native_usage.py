@@ -446,3 +446,103 @@ def test_opencode_report_accepts_its_families_and_rejects_others():
     rows[0]['protocol'] = 'bedrock-converse'
     with pytest.raises(ValueError, match='protocol mismatch'):
         native_usage_report(log, rows, contracts={adapter.profile_digest: OPENCODE})
+
+
+def test_tiered_tariff_prices_per_call_by_context_and_preserves_flat_compat():
+    from decimal import Decimal
+    from compute_plane.native_usage import enrich_provider_costs, tariff_dict, tariff_rates
+
+    flat = tariff()
+    assert flat.tiers_json is None
+    assert "tiers_json" not in tariff_dict(flat)
+    assert UsageTariff("USD", "fixture", "2026-11-30", flat.rates_json, tiers_json="[]").tiers_json is None
+
+    base = dict(zip(BILLABLE, ("0.1", "0.01", "0.125", "0.5")))
+    over_100k = dict(zip(BILLABLE, ("0.5", "0.05", "0.625", "2.5")))
+    over_200k = dict(zip(BILLABLE, ("1.0", "0.1", "1.25", "5.0")))
+    tiered = UsageTariff(
+        "USD",
+        "fixture tiered",
+        "2026-11-30",
+        json.dumps(base),
+        tiers_json=json.dumps([
+            {"above": 200000, "rates": over_200k},
+            {"above": 100000, "rates": over_100k},
+        ]),
+    )
+    assert "tiers_json" in tariff_dict(tiered)
+    # Upper bound when input_tokens is None selects highest rates across base and all tiers.
+    assert tariff_rates(tiered, None) == over_200k
+    assert tariff_rates(tiered, 10000) == base
+    assert tariff_rates(tiered, 100000) == base
+    assert tariff_rates(tiered, 100001) == over_100k
+    assert tariff_rates(tiered, 200000) == over_100k
+    assert tariff_rates(tiered, 200001) == over_200k
+
+    # Small call (10k input <= 100k) uses base rate (1x, not 5x).
+    small = normalize_usage({"prompt_tokens": 10000, "completion_tokens": 1000, "total_tokens": 11000,
+                             "prompt_tokens_details": {"cached_tokens": 0}}, CHAT)
+    small_cost = price_usage(small, tiered)
+    assert small_cost["complete"] is True
+    assert Decimal(small_cost["known_amount"]) == Decimal("0.0015")
+    assert small_cost["tariff"]["tiers_json"] == tiered.tiers_json
+
+    # Call just over 100k uses the 100k tier (5x).
+    medium = normalize_usage({"prompt_tokens": 100001, "completion_tokens": 1000, "total_tokens": 101001,
+                              "prompt_tokens_details": {"cached_tokens": 0}}, CHAT)
+    medium_cost = price_usage(medium, tiered)
+    assert medium_cost["complete"] is True
+    assert Decimal(medium_cost["known_amount"]) == Decimal("0.0525005")
+
+    # Call over 200k uses the 200k tier (10x).
+    large = normalize_usage({"prompt_tokens": 200001, "completion_tokens": 1000, "total_tokens": 201001,
+                             "prompt_tokens_details": {"cached_tokens": 0}}, CHAT)
+    large_cost = price_usage(large, tiered)
+    assert large_cost["complete"] is True
+    assert Decimal(large_cost["known_amount"]) == Decimal("0.205001")
+
+    # Missing input_tokens with context tiers cannot fabricate exact output cost: stays incomplete.
+    unknown_in = {"tokens": {k: None for k in (*BILLABLE, "input_tokens", "reasoning_tokens", "total_tokens")}}
+    unknown_in["tokens"]["output_tokens"] = 1000
+    unknown_cost = price_usage(unknown_in, tiered)
+    assert unknown_cost["complete"] is False
+    assert "output_tokens" in unknown_cost["unpriced_categories"]
+    assert unknown_cost["known_amount"] == "0"
+
+    # Always-on tier (above == 0) merges conservatively on every call, including None cache rates.
+    always_rates = {"uncached_input_tokens": "9", "cache_read_tokens": None,
+                    "cache_write_tokens": None, "output_tokens": "45"}
+    always_tiered = UsageTariff(
+        "USD", "fixture always", "2026-11-30", json.dumps(base),
+        tiers_json=json.dumps([{"above": 0, "rates": always_rates}]),
+    )
+    assert tariff_rates(always_tiered, 10) == always_rates
+    assert tariff_rates(always_tiered, None) == always_rates
+
+    # enrich_provider_costs round-trips tiered tariff dicts cleanly without losing tiers_json.
+    report_in = {"calls": [{
+        "execution": "possibly_executed",
+        "raw_usage": {"prompt_tokens": 10000, "completion_tokens": 1000, "total_tokens": 11000,
+                      "prompt_tokens_details": {"cached_tokens": 0}},
+        "normalized": {"contract": {"layout": "chat-inclusive", "source": "fixture"}, "tokens": {}},
+        "cost": {"complete": False, "tariff": tariff_dict(tiered)},
+    }]}
+    enriched = enrich_provider_costs(report_in)
+    assert Decimal(enriched["known_cost_by_currency"]["USD"]) == Decimal("0.0015")
+    assert enriched["calls"][0]["cost"]["tariff"]["tiers_json"] == tiered.tiers_json
+
+
+@pytest.mark.parametrize("bad_tiers", [
+    123,
+    "{}",
+    "[1]",
+    '[{"above": -1, "rates": {"uncached_input_tokens": "1", "cache_read_tokens": "1", "cache_write_tokens": "1", "output_tokens": "1"}}]',
+    '[{"above": true, "rates": {"uncached_input_tokens": "1", "cache_read_tokens": "1", "cache_write_tokens": "1", "output_tokens": "1"}}]',
+    '[{"above": 100, "rates": {"uncached_input_tokens": "1"}}]',
+    '[{"above": 100, "rates": {"uncached_input_tokens": "1", "cache_read_tokens": "1", "cache_write_tokens": "1", "output_tokens": "-1"}}]',
+    '[{"above": 100, "rates": {"uncached_input_tokens": "1", "cache_read_tokens": "1", "cache_write_tokens": "1", "output_tokens": "1"}, "extra": 1}]',
+])
+def test_tiered_tariff_rejects_malformed_tiers_json(bad_tiers):
+    flat = tariff()
+    with pytest.raises(ValueError):
+        UsageTariff("USD", "fixture", "2026-11-30", flat.rates_json, tiers_json=bad_tiers)
