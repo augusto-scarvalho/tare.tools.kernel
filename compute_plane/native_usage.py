@@ -32,6 +32,53 @@ class UsageContract:
             raise ValueError("explicit per-request usage contract and source required")
 
 
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant in tariff: {value}")
+
+
+def _validate_rates(rates):
+    if not isinstance(rates, dict) or set(rates) != set(BILLABLE):
+        raise ValueError("explicit rate or null required for every category")
+    for value in rates.values():
+        try:
+            amount = Decimal(value) if isinstance(value, str) else None
+        except InvalidOperation:
+            amount = None
+        if value is not None and (amount is None or not amount.is_finite() or amount < 0):
+            raise ValueError("rates must be finite nonnegative decimal strings")
+    return {k: rates[k] for k in BILLABLE}
+
+
+def _parse_tiers(tiers_json):
+    if not isinstance(tiers_json, str):
+        raise ValueError("tiers_json must be a JSON string or None")
+    try:
+        parsed = json.loads(tiers_json, parse_constant=_reject_json_constant)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("tiers_json must be valid strict JSON") from exc
+    if not isinstance(parsed, list):
+        raise ValueError("tiers_json must decode to a list of tier objects")
+    normalized = []
+    for entry in parsed:
+        if not isinstance(entry, dict) or set(entry) != {"above", "rates"}:
+            raise ValueError("each tier requires exact keys 'above' and 'rates'")
+        above = entry["above"]
+        if type(above) is not int or above < 0:
+            raise ValueError("tier 'above' must be a nonnegative integer")
+        normalized.append({"above": above, "rates": _validate_rates(entry["rates"])})
+    if not normalized:
+        return None
+    normalized.sort(key=lambda item: (item["above"], encode(item["rates"])))
+    return encode(normalized)
+
+
+def _upper_bound_rates(rate_dicts):
+    return {
+        k: None if any(r[k] is None for r in rate_dicts) else str(max(Decimal(r[k]) for r in rate_dicts))
+        for k in BILLABLE
+    }
+
+
 @dataclass(frozen=True)
 class UsageTariff:
     currency: str
@@ -39,21 +86,46 @@ class UsageTariff:
     effective_at: str
     # Decimal strings per million tokens; null is an unpriced category.
     rates_json: str
+    # Optional canonical JSON list of {'above': int >= 0, 'rates': {BILLABLE: rate_or_null}} tiers.
+    tiers_json: str | None = None
 
     def __post_init__(self):
         if not all(isinstance(v, str) and v.strip() for v in (self.currency, self.source, self.effective_at)):
             raise ValueError("tariff currency, source and effective date required")
-        rates = object_json(self.rates_json)
-        if set(rates) != set(BILLABLE):
-            raise ValueError("explicit rate or null required for every category")
-        for value in rates.values():
-            try:
-                amount = Decimal(value) if isinstance(value, str) else None
-            except InvalidOperation:
-                amount = None
-            if value is not None and (amount is None or not amount.is_finite() or amount < 0):
-                raise ValueError("rates must be finite nonnegative decimal strings")
+        rates = _validate_rates(object_json(self.rates_json))
         object.__setattr__(self, "rates_json", encode(rates))
+        if self.tiers_json is not None:
+            object.__setattr__(self, "tiers_json", _parse_tiers(self.tiers_json))
+
+
+def tariff_dict(tariff: UsageTariff):
+    """Canonical tariff dictionary; omits tiers_json for flat tariffs so existing receipt digests stay intact."""
+    data = {"currency": tariff.currency, "source": tariff.source,
+            "effective_at": tariff.effective_at, "rates_json": tariff.rates_json}
+    if tariff.tiers_json is not None:
+        data["tiers_json"] = tariff.tiers_json
+    return data
+
+
+def tariff_rates(tariff: UsageTariff, input_tokens: int | None = None):
+    """Per-category rates for a call of `input_tokens`, or a conservative upper bound across all tiers when None."""
+    base = json.loads(tariff.rates_json)
+    if not tariff.tiers_json:
+        return base
+    tiers = json.loads(tariff.tiers_json)
+    if input_tokens is None:
+        return _upper_bound_rates([base, *(t["rates"] for t in tiers)])
+    if type(input_tokens) is not int or input_tokens < 0:
+        raise ValueError("input_tokens must be a nonnegative integer or None")
+    always = [t["rates"] for t in tiers if t["above"] == 0]
+    triggered = [t for t in tiers if t["above"] > 0 and input_tokens > t["above"]]
+    if triggered:
+        top = max(t["above"] for t in triggered)
+        active = [t["rates"] for t in triggered if t["above"] == top]
+    else:
+        active = [base]
+    combined = [*active, *always]
+    return combined[0] if len(combined) == 1 else _upper_bound_rates(combined)
 
 
 def deployment_contract(deployment):
@@ -191,7 +263,25 @@ def price_usage(normalized, tariff: UsageTariff | None):
     if tariff is None:
         return {"currency": None, "known_amount": None, "complete": False,
                 "unpriced_categories": list(BILLABLE), "tariff": None}
-    rates, amount, missing = json.loads(tariff.rates_json), Decimal(0), []
+    input_tokens = normalized["tokens"].get("input_tokens")
+    if tariff.tiers_json and input_tokens is None:
+        tiers = json.loads(tariff.tiers_json)
+        context_tiers = [t for t in tiers if t["above"] > 0]
+        if not context_tiers:
+            rates = tariff_rates(tariff, 0)
+        else:
+            possible = [tariff_rates(tariff, 0), *(tariff_rates(tariff, t["above"] + 1) for t in context_tiers)]
+            rates = {}
+            for field in BILLABLE:
+                vals = [r[field] for r in possible]
+                if any(v is None for v in vals):
+                    rates[field] = None
+                else:
+                    uniq = {Decimal(v) for v in vals}
+                    rates[field] = vals[0] if len(uniq) == 1 else None
+    else:
+        rates = tariff_rates(tariff, input_tokens)
+    amount, missing = Decimal(0), []
     for field in BILLABLE:
         tokens, rate = normalized["tokens"][field], rates[field]
         if tokens == 0 or rate is not None and Decimal(rate) == 0:
@@ -201,7 +291,7 @@ def price_usage(normalized, tariff: UsageTariff | None):
         else:
             amount += Decimal(tokens) * Decimal(rate) / Decimal(1000000)
     return {"currency": tariff.currency, "known_amount": str(amount), "complete": not missing,
-            "unpriced_categories": missing, "tariff": asdict(tariff)}
+            "unpriced_categories": missing, "tariff": tariff_dict(tariff)}
 
 
 def reported_cost(raw, contract: UsageContract | None):
