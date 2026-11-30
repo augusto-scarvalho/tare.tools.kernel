@@ -170,7 +170,7 @@ jobs:
         if: success() || steps.stock.outcome == 'failure'
         env:
           TARE_REQUIRE_SANDBOX: '1'
-        run: python -m pytest tests/test_linux_bwrap.py -v -rs -k "not stock_host" --junitxml=kernel-linux-sandbox.xml
+        run: python -m pytest tests/test_linux_bwrap.py tests/test_file_confinement.py -v -rs -k "not stock_host" --junitxml=kernel-linux-sandbox.xml
 
       - name: Upload test receipt
         if: always()

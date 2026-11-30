@@ -380,6 +380,30 @@ class NativeCapabilities:
             self._tools.on_progress = lambda sample: on_progress(getattr(self._request, 'effect_id', None), sample)
         self._staged_effects = staged_effects
 
+    def bind_file_confinement(self, confinement):
+        """Host-only installation of OS-level file-tool confinement before the first effect."""
+        if (self._started or self._request is not None
+                or getattr(self._tools, 'file_confinement', None) is not None):
+            raise ValueError('file_confinement_binding_invalid')
+        required = ('list_dir', 'read_file', 'stat_sha256', 'write_file', 'delete_file',
+                    'rename_file', 'is_denied', 'receipt', 'close')
+        if any(not callable(getattr(confinement, name, None)) for name in required):
+            raise ValueError('file_confinement_interface_invalid')
+        roots = getattr(confinement, 'roots', None)
+        writable = getattr(confinement, 'writable', None)
+        if (not isinstance(roots, dict) or set(roots) != set(self._tools.roots)
+                or any(Path(roots[k]).resolve(strict=True) != self._tools.roots[k] for k in self._tools.roots)):
+            raise ValueError('file_confinement_repositories_mismatch')
+        expected_writable = {k: tuple(self._tools.config.get('writable', {}).get(k, ())) for k in self._tools.roots}
+        if (not isinstance(writable, dict)
+                or {k: tuple(writable.get(k, ())) for k in self._tools.roots} != expected_writable):
+            raise ValueError('file_confinement_writable_mismatch')
+        self._tools.file_confinement = confinement
+
+    def file_confinement_receipt(self):
+        fc = getattr(self._tools, 'file_confinement', None)
+        return fc.receipt() if fc is not None else None
+
     def claim_action(self, action, authorization):
         if self._request is None or self._control is None or self._control.should_stop():
             raise ValueError('command_effect_context_unavailable')
