@@ -36,7 +36,17 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024
 DELIVERY_TOOL = "tare_deliver"
 TRUNCATED_TOOL_CALL = "malformed_tool_call"  # NInfer, when the output limit cuts a call
 INVALID_CLI_REPLY = "invalid_cli_reply"  # vendor CLI turn whose answer is not the JSON object
-REPAIRABLE_DELIVERY_ISSUES = frozenset({'missing','native_artifact_source_not_observed','native_artifact_ignored_target'})
+REPAIRABLE_DELIVERY_ISSUES = frozenset({
+    'missing',
+    'native_artifact_source_not_observed',
+    'native_artifact_ignored_target',
+    'native_artifact_over_budget',
+})
+REFUSAL_STOP_REASONS = frozenset({
+    'content_filter', 'refusal', 'anthropic:refusal', 'responses:refusal',
+    'gemini:SAFETY', 'gemini:PROHIBITED_CONTENT', 'gemini:RECITATION',
+    'guardrail_intervened', 'content_filtered',
+})
 STAND_IN_CALLS = {
     TRUNCATED_TOOL_CALL: {'code': 'TRUNCATED_TOOL_CALL', 'message':
         'The previous response reached the output limit before its tool call was closed. No tools from '
@@ -1305,7 +1315,12 @@ class NativeModelAdapter:
             raw_calls = assistant.get("tool_calls", [])
             if self.response_mode == "text" and (raw_calls or assistant.get("function_call")):
                 raise ValueError("tools are not allowed in text generation")
-            complete = choice.get("finish_reason") == ("tool_calls" if raw_calls else "stop")
+            refusal_text = assistant.get("refusal") if isinstance(assistant.get("refusal"), str) else ""
+            if refusal_text and refusal_text not in text:
+                text = (text.rstrip() + "\n\n" + refusal_text) if text.strip() else refusal_text
+            provider_refusal = (choice.get("finish_reason") in REFUSAL_STOP_REASONS
+                                or (bool(refusal_text.strip()) and not raw_calls))
+            complete = (not provider_refusal) and choice.get("finish_reason") == ("tool_calls" if raw_calls else "stop")
             calls = [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in raw_calls] if complete else []
         else:
             observed = None  # Converse identifies the requested route, not the backend model.
@@ -1315,7 +1330,8 @@ class NativeModelAdapter:
             uses = [block["toolUse"] for block in blocks if "toolUse" in block]
             if self.response_mode == "text" and uses:
                 raise ValueError("tools are not allowed in text generation")
-            complete = response.get("stopReason") == ("tool_use" if uses else "end_turn")
+            provider_refusal = response.get("stopReason") in REFUSAL_STOP_REASONS
+            complete = (not provider_refusal) and response.get("stopReason") == ("tool_use" if uses else "end_turn")
             calls = [(c["toolUseId"], c["name"], encode(c["input"])) for c in uses] if complete else []
         if assistant.get("role") != "assistant" or not isinstance(text, str):
             raise ValueError("invalid assistant envelope")
@@ -1406,6 +1422,10 @@ class NativeModelAdapter:
                         if any(i['code']=='native_artifact_ignored_target' for i in rejected.issues):
                             recovery['message'] += (' Git ignores a planned output at the listed field. Choose a '
                                 'versioned target path; do not change ignore rules or force-track private outputs.')
+                        if any(i['code'] == 'native_artifact_over_budget' for i in rejected.issues):
+                            recovery['message'] += (' The proposal exceeded the 32 KiB artifact budget. Keep the same '
+                                'plan structure, change only what the findings touch, omit long code or prose quotes, '
+                                'and resend a compact valid proposal.')
                         continue
                     raise DeliveryRejected(exc) from None
                 delivery = True
@@ -1436,6 +1456,8 @@ class NativeModelAdapter:
                     "usage": response.get("usage"), "usage_semantics": "raw_" + self.profile.protocol}
         metadata['provider_stop_reason'] = (choice.get('finish_reason') if self.profile.protocol in CHAT_PROTOCOLS
                                             else response.get('stopReason'))
+        if provider_refusal:
+            metadata['provider_refusal'] = True
         # Per-context-item attribution grows with every turn. Keep all billing
         # counters here, and the complete receipt in the observation journal.
         if isinstance(metadata['usage'], dict) and 'attribution' in metadata['usage']:

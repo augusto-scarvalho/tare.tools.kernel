@@ -117,6 +117,8 @@ def to_chat(response):
                  '_anthropic_content': copy.deepcopy(blocks)}
     if calls:
         assistant['tool_calls'] = calls
+    finish = (('tool_calls' if calls else 'stop') if complete
+              else 'length' if stop == 'max_tokens'
+              else 'anthropic:' + stop)
     return {'model': response.get('model'), 'usage': response.get('usage'),
-            'choices': [{'message': assistant, 'finish_reason':
-                         ('tool_calls' if calls else 'stop') if complete else 'length'}]}
+            'choices': [{'message': assistant, 'finish_reason': finish}]}
