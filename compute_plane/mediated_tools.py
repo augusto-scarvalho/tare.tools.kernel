@@ -243,9 +243,17 @@ class MediatedTools:
             supervision['on_progress'] = self.on_progress
         with tempfile.TemporaryDirectory(prefix="tare-command-",
                 dir=io_path(self.scratch_root) if self.scratch_root is not None else None) as temporary:
+            before_state = {'captured': False, 'tree': None, 'gap': None}
             def effect():
                 if not read_only:
                     self.before_effect()
+                if protected and not read_only:
+                    from .tree_effects import snapshot_tree
+                    try:
+                        before_state['tree'], before_state['gap'] = snapshot_tree(root)
+                    except Exception:
+                        before_state['tree'], before_state['gap'] = None, 'snapshot_error'
+                    before_state['captured'] = True
                 extra_kwargs = {}
                 if self.process_factory is not None:
                     extra_kwargs["process_factory"] = self.process_factory
@@ -261,25 +269,36 @@ class MediatedTools:
                     environment_digest(environment), self.command_grant_sha256, argv, json.dumps({'argv': argv, 'timeout': recorded_timeout,
                         'read_only': read_only, 'output_bytes': output_bytes}, sort_keys=True, allow_nan=False))
                 process = invoke(self.command_mediation, facts, effect)
+            file_effects = {}
+            if before_state['captured']:
+                if process.get('cleanup_verified') is True:
+                    from .tree_effects import compare_tree_snapshot
+                    try:
+                        file_effects = compare_tree_snapshot(root, before_state['tree'], before_state['gap'])
+                    except Exception:
+                        file_effects = {'changed_paths_unavailable': 'snapshot_error'}
+                else:
+                    file_effects = {'changed_paths_unavailable': 'cleanup_unverified'}
+                before_state['tree'] = None
             if (not process["cleanup_verified"] or process["cancelled"] or process["timeout"]
                     or process.get('stalled') or process.get('isolation_violation')):
                 tail = (read_output_tail(temporary, min(output_bytes, 8192))
                         if process.get('cleanup_verified') is True and not process.get('isolation_violation') else '')
-                raise CommandInterrupted(process, partial_output=tail)
+                raise CommandInterrupted(process, partial_output=tail, file_effects=file_effects)
             if process['output_limit']:
                 if not partial_read:
                     tail = (read_output_tail(temporary, min(output_bytes, 8192))
                             if process.get('cleanup_verified') is True and not process.get('isolation_violation') else '')
-                    raise CommandInterrupted(process, partial_output=tail)
+                    raise CommandInterrupted(process, partial_output=tail, file_effects=file_effects)
                 # Only a trusted read-only caller may consume a captured prefix,
                 # after proved cleanup. Stderr is never filename inventory.
                 with (Path(temporary)/'stdout.txt').open('rb') as stream:
                     raw=stream.read(output_bytes)
                 return {'returncode':process['exit_code'],'output':raw.decode('utf-8',errors='replace'),
-                        'output_truncated':True,'output_limit':True,'process':process}
+                        'output_truncated':True,'output_limit':True,'process':process,**file_effects}
             raw = (Path(temporary) / "stdout.txt").read_bytes() + (Path(temporary) / "stderr.txt").read_bytes()
             return {"returncode": process["exit_code"], "output": raw[:output_bytes].decode("utf-8", errors="replace"),
-                    "output_truncated": len(raw) > output_bytes, "process": process}
+                    "output_truncated": len(raw) > output_bytes, "process": process, **file_effects}
 
     def edited_text(self, old, args):
         if 'changes' in args:
@@ -591,7 +610,7 @@ class MediatedTools:
 
 
 class CommandInterrupted(OSError):
-    def __init__(self, receipt, partial_output=''):
+    def __init__(self, receipt, partial_output='', file_effects=None):
         reason = receipt.get('reason') if isinstance(receipt, dict) else None
         super().__init__(
             reason if isinstance(reason, str) and reason else
@@ -599,3 +618,4 @@ class CommandInterrupted(OSError):
             if receipt.get('stalled') is True else "command_interrupted_or_cleanup_unverified")
         self.receipt = receipt
         self.partial_output = partial_output if isinstance(partial_output, str) else ''
+        self.file_effects = dict(file_effects) if isinstance(file_effects, dict) else {}

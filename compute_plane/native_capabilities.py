@@ -601,6 +601,8 @@ class NativeCapabilities:
                     output['detail'] = exc.detail[:600]
             if isinstance(exc, CommandInterrupted):
                 output['process'] = exc.receipt
+                if getattr(exc, 'file_effects', None):
+                    output.update(exc.file_effects)
                 if exc.partial_output:
                     output['partial_output'] = exc.partial_output
                 idle = round(exc.receipt['idle_ms'] / 1000) if exc.receipt.get('stalled') is True else None
