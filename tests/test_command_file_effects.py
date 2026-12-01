@@ -221,10 +221,10 @@ def test_tree_effects_unreadable_subtree_dir_bounds_and_dir_replacement(tmp_path
 
     # 2. Nested unreadable directory fails closed with subtree_unreadable (no false deletions).
     real_scandir = os.scandir
-    restricted = str((tmp_path / 'd1').resolve())
+    restricted = os.path.normpath(str((tmp_path / 'd1').resolve()))
 
     def deny_nested(path):
-        if str(Path(path).resolve()) == restricted:
+        if os.path.normpath(os.fspath(path)) == restricted:
             raise PermissionError('denied')
         return real_scandir(path)
 
@@ -237,7 +237,7 @@ def test_tree_effects_unreadable_subtree_dir_bounds_and_dir_replacement(tmp_path
     real_lstat = os.lstat
 
     def fake_lstat(path):
-        if str(Path(path).resolve()) == restricted:
+        if os.path.normpath(os.fspath(path)) == restricted:
             return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777, st_dev=0, st_ino=0, st_file_attributes=0)
         return real_lstat(path)
 

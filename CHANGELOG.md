@@ -4,6 +4,7 @@ Notable changes to `tare.tools.kernel` are recorded here, newest first.
 
 ## Unreleased
 
+- Avoid `Path.resolve()` recursion inside monkeypatched `os.lstat`/`os.scandir` in `tests/test_command_file_effects.py` on POSIX.
 - Add bounded, symlink-safe per-command before/after tree snapshotting (`kernel-command-file-effects`) (`compute_plane/tree_effects.py`, `compute_plane/terminal_sessions.py`, `compute_plane/mediated_tools.py`, `tests/test_command_file_effects.py`): snapshot the command working directory before launch and after verified cleanup in `TerminalSessions` (`_Command`) and `MediatedTools.command(..., protected=True)`, returning `changed_paths` (plus `deleted_paths` and `changed_paths_truncated` when applicable, or `changed_paths_unavailable` when bounds/cleanup prevent reliable attribution) directly in `effect_returned` payloads while skipping `.git`/cache/dependency directories, never traversing symlinks/reparse points, and using bounded small-file digests to detect same-size edits without false positives on mtime-only touches. Version 0.9.108.
 - Preserve `Path.open('rb')` compatibility in `MediatedTools._read_regular_bytes()` while retaining `os.fstat(fd)` regular-file and hardlink (`st_nlink == 1`) verification on real OS descriptors.
 - Qualify Linux `bwrap` unmounted-path denial (`exists=False` on ENOENT inside mount namespace alongside Windows `PermissionError`) in `tests/test_file_confinement.py`.
