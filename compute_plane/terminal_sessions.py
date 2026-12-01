@@ -20,6 +20,7 @@ import time
 from uuid import uuid4
 
 from .managed_process import WindowsJob, _group_live
+from .tree_effects import compare_tree_snapshot, snapshot_tree
 
 
 def _positive(value, name):
@@ -80,10 +81,19 @@ class _Command:
         self.mode, self.columns, self.rows = mode, columns, rows
         self.may_have_executed = False
         self._terminal_close_attempted = False
+        self._cwd = None
+        self._before_tree = None
+        self._before_tree_gap = None
+        self.file_effects = {}
 
     def launch(self, argv, cwd, env, timeout):
         self.timeout = timeout
         self.label = ' '.join([Path(argv[0]).name,*argv[1:]])[:240]
+        self._cwd = cwd
+        try:
+            self._before_tree, self._before_tree_gap = snapshot_tree(cwd)
+        except Exception:
+            self._before_tree, self._before_tree_gap = None, 'snapshot_error'
         try:
             if os.name == 'nt':
                 self.job = WindowsJob()
@@ -261,10 +271,21 @@ class _Command:
                             pass
                 if self.mode == 'pty':
                     self.process.close_process()
+            effects = {}
+            if self.may_have_executed and self._cwd is not None:
+                if not cleanup_verified:
+                    effects = {'changed_paths_unavailable': 'cleanup_unverified'}
+                else:
+                    try:
+                        effects = compare_tree_snapshot(self._cwd, self._before_tree, self._before_tree_gap)
+                    except Exception:
+                        effects = {'changed_paths_unavailable': 'snapshot_error'}
+            self._before_tree = None
             with self.lock:
                 self.input_closed = True
                 # Publish completion and outcome together: observers must never
                 # treat a still-running snapshot as verified final cleanup.
+                self.file_effects = effects
                 self.cleanup_verified = cleanup_verified
                 self.status = ('unknown' if not self.cleanup_verified else
                                'failed' if self.reason == 'start_failed' else
@@ -302,7 +323,8 @@ class _Command:
                             'linux-terminal-session' if self.mode == 'pty' else 'posix-process-group',
                 mode=self.mode, columns=self.columns if self.mode == 'pty' else None,
                 rows=self.rows if self.mode == 'pty' else None,
-                output={s: out.read(cursors.get(s, 0), limit) for s, out in self.output.items()})
+                output={s: out.read(cursors.get(s, 0), limit) for s, out in self.output.items()},
+                **{k: list(v) if isinstance(v, list) else v for k, v in self.file_effects.items()})
 
     def send(self, request_id, data):
         raw = data.encode('utf-8')
