@@ -71,21 +71,23 @@ skills and 3,882 of permissions.
 
 ### AGY
 
-AGY has a real reading only. One minimal call with tare's AGY command, then tare reads the conversation that call
-created, named by the `conversation_id` the call reports, and never another one.
+AGY has a zero-token reading (`read('cli://agy', executable)`), and on 1.5.x it matched a real call block for block.
 
-- **Where AGY keeps it.** In `~/.gemini/antigravity-cli/conversations/<id>.db` (SQLite), as `gen_metadata.data`.
-- **How it is read.** That record is a protobuf with no published schema, so it is read by the marks in its text,
-  never by field numbers. Without those marks the reading raises "could not be read" instead of guessing.
-- **What it finds.** Tare's system text inside `<System Prompt>…</System Prompt>`. Tare's request inside
-  `<USER_REQUEST>…</USER_REQUEST>`, followed by AGY's blocks (`request:<TAG>`): `ADDITIONAL_METADATA` (the local
-  time) and `USER_SETTINGS_CHANGE` (the model selection). The tools: `finish`, whose schema is tare's but whose
-  description is AGY's, and `manage_task`, which AGY adds.
+- **Zero-token reading.** Tare starts AGY with its own agent/plugin command plus `--settings '{"modelProvider":"gemini"}'`,
+  an isolated temporary `HOME`/`USERPROFILE`, a placeholder `GEMINI_API_KEY`, and `GOOGLE_GEMINI_BASE_URL` pointed at a
+  local `127.0.0.1` loopback recorder (with proxy env vars cleared).
+  - The recorder reads only `Content-Length`, parses the first `:generateContent` / `:streamGenerateContent` JSON body,
+    and refuses the request with HTTP 400 so nothing leaves the machine, zero tokens are spent, and no conversation is
+    written to the owner's `~/.gemini/antigravity-cli/conversations`.
+  - `agy_request_items()` reads `<System Prompt>` (`system:frame`), `<USER_REQUEST>` (`request:frame`), every tagged
+    block after it (`request:ADDITIONAL_METADATA`, `request:USER_SETTINGS_CHANGE`, etc.), and every declared tool
+    (`tool:finish`, `tool:manage_task`), refusing to guess if AGY changes its framing marks.
+  - Because the reading sees the actual wire request sent to the model, it also confirms that saved AGY permission rules
+    are not sent to the model.
+- **Optional real reading (`read_real`).** Kept only when asked by name (e.g. `tools/vendor_guidance_capture.py real agy`)
+  to cross-check a future AGY version against its SQLite `gen_metadata.data` protobuf record. Records `'model'`.
 - **Controls.** Every AGY item can only be read.
-- **Starting point.** `AGY_STARTING_POINT` holds what one AGY 1.5.7 call showed on 2026-11-12. It is shown until a
-  reading of the installed AGY replaces it.
-- **What it cannot see.** The same record holds the owner's saved permission rules. Nothing shows whether they
-  reach the model, so they are neither read nor listed.
+- **Starting point.** `AGY_STARTING_POINT` holds what one AGY 1.5.7 call showed on 2026-11-12 until a reading replaces it.
 
 Machine and day values become placeholders: `<working directory>`, `<account email>`, `<date>`, `<local time>`,
 `<OS version>`, `<model name>`, `<model id>`, `<knowledge cutoff>`, `<tokens>`, `<CLI version>`, `<time zone>`
@@ -158,10 +160,13 @@ spells it.
 
 ## How each control works
 
-**Claude Code.** The choices travel as a mod written into the call's temporary folder (`tare-guidance/`) and loaded
-with `--plugin-dir`. Its `prompt.context` hook drops the chosen context blocks. Its `prompt.attachment` hook
-answers `{text: null}` (leave out) or the owner's text for the chosen attachment types. The call is refused before
-anything is sent when:
+**Claude Code.** Removing `attachment:total_tokens_reminder` uses Claude Code's official environment switch
+`CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off` (recorded under `receipt['vendor_guidance']['env_switches']`): when it is the
+only saved Claude choice, no plugin mod is written, `--plugin-dir` is not required, and `disableAllHooks: true` stays on
+for toolless calls. Other choices (and replacing `attachment:total_tokens_reminder` with custom text) travel as a mod
+written into the call's temporary folder (`tare-guidance/`) and loaded with `--plugin-dir`. Its `prompt.context` hook
+drops the chosen context blocks. Its `prompt.attachment` hook answers `{text: null}` (leave out) or the owner's text for
+the chosen attachment types. The call is refused before anything is sent when:
 
 - the CLI is older than 2.1.322 (`CLI_GUIDANCE_UNSUPPORTED`), the release first measured;
 - its `--help` lacks `--plugin-dir` (`CLI_CAPABILITY_UNAVAILABLE`, `missing_cli_switches`).

@@ -3,13 +3,16 @@
 Tare replaces each CLI's main prompt, yet the CLI still adds blocks of its own. `read()` asks the installed CLI what
 it adds now, with zero tokens: Claude Code runs with tare's own flags against a recorder on this machine
 (127.0.0.1) that answers every request with an error, so the login token never leaves the machine and nothing
-reaches the provider; Codex renders the model's input with its own `debug prompt-input`, which sends nothing.
-`read_real()` makes one minimal real call, only when asked by name: Claude Code with tare's mod recording every
-piece, AGY from its own record of that call. Machine and day values become placeholders, so two readings of one CLI
-give the same texts. A choice maps an item
-id to None (leave the block out) or a text sent in its place; VendorCliClient applies it and refuses, before
-anything is sent, one its CLI cannot honour. `transport_texts()` shows the protocol texts tare itself sends.
-`claude_models()` reads, through the same recorder, which model id each Claude Code family alias names.
+reaches the provider; Codex renders the model's input with its own `debug prompt-input`, which sends nothing; AGY
+runs with tare's own flags in Gemini API-key mode (isolated temp home, placeholder key) against a recorder on this
+machine (127.0.0.1) that refuses every request, so nothing leaves the machine and no conversation is left in the
+owner's AGY history. `read_real()` makes one minimal real call, only when asked by name: Claude Code with tare's mod
+recording every piece, AGY from its own record of that call. Machine and day values become placeholders, so two
+readings of one CLI give the same texts. A choice maps an item id to None (leave the block out) or a text sent in
+its place; VendorCliClient applies it (using official env switches like CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off where
+available) and refuses, before anything is sent, one its CLI cannot honour. `transport_texts()` shows the protocol
+texts tare itself sends. `claude_models()` reads, through the same recorder, which model id each Claude Code family
+alias names.
 """
 import json
 import os
@@ -74,6 +77,8 @@ MARKS = {kind: re.compile(rf'<<tare {kind} ([^>\s]+)>>(.*?)<</tare {kind}>>', re
 # The first release measured. An older one may load the folder without running its hooks module, which would
 # leave a choice silently unapplied, so the call is refused instead.
 CLAUDE_GUIDANCE_MINIMUM = '2.1.322'
+# Official Claude Code environment switches that remove a block cleanly without turning on plugin hooks.
+CLAUDE_ENV_REMOVALS = {'attachment:total_tokens_reminder': ('CLAUDE_CODE_TOTAL_TOKENS_REMINDER', 'off')}
 # Codex can leave these blocks out (`-c <key>=false`), never rewrite them; a block it shows under another leading
 # tag can only be read. The tag is how `codex debug prompt-input` shows the block.
 CODEX_SWITCHES = {'skills_instructions': 'skills.include_instructions',
@@ -83,15 +88,17 @@ CODEX_SWITCHES = {'skills_instructions': 'skills.include_instructions',
 NOTES = {
     'cli://claude': 'Read by starting Claude Code with tare\'s own settings, pointed at a recorder on this machine '
                     'that refuses every request: the login token stays inside the machine and nothing reaches the '
-                    'provider. Removing and replacing work through a small mod tare loads for the call; it needs '
-                    'Claude Code\'s hooks on, so while a Claude choice is saved, calls that tare normally runs with '
-                    'hooks off also run the hooks of the plugins built into Claude Code. If the mod fails, Claude '
-                    'Code sends its own text anyway.',
+                    'provider. Removing `total_tokens_reminder` uses Claude Code\'s official '
+                    'CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off env switch (no hooks needed); other removals and '
+                    'replacements work through a small mod tare loads for the call, which needs Claude Code\'s hooks '
+                    'on. If the mod fails, Claude Code sends its own text anyway.',
     'cli://codex': 'Read with Codex\'s own `debug prompt-input`, which sends nothing, as tare\'s real call would '
                    'show it: the skills installed here, but neither your login nor your config.toml. Codex can '
                    'leave a block out but not rewrite it; tare proves each removal once per Codex version.',
-    'cli://agy': 'Read from the record AGY keeps of one small real call tare makes when a new AGY version appears. '
-                 'Nothing here can be changed.'}
+    'cli://agy': 'Read by starting AGY with tare\'s own settings in Gemini API-key mode (isolated temp home, '
+                 'placeholder key), pointed at a recorder on this machine that refuses every request: nothing leaves '
+                 'the machine, no tokens are spent, and no conversation is left in your AGY history. Nothing here can '
+                 'be changed.'}
 READING_PROMPT = 'Tare reads what this CLI adds on its own.'
 REAL_PROMPT = 'Reply with the text OK and nothing else.'
 # What one real AGY 1.5.7 call showed on 2026-11-12 (read_real), until a reading of the installed AGY replaces it.
@@ -166,6 +173,12 @@ def receipt(choices):
             'sha256': sha(choices)}
 
 
+def claude_env_removals(choices):
+    """Choices Claude Code honours via an official environment switch instead of the hooks mod."""
+    return {k: CLAUDE_ENV_REMOVALS[k] for k, v in (choices or {}).items()
+            if k in CLAUDE_ENV_REMOVALS and v is None}
+
+
 def claude_mod(root, choices, *, tag=False, record=False):
     """Write the mod that applies validated Claude choices to one call (for a local reading it also marks every
     block, for a real reading it records every piece as sent); returns the folder for --plugin-dir."""
@@ -176,13 +189,14 @@ def claude_mod(root, choices, *, tag=False, record=False):
     (folder/'hooks').mkdir()
     (folder/'.claude-plugin/plugin.json').write_text(encode({
         'name': 'tare-guidance', 'version': '1.0.0',
-        'description': 'Applies the owner\'s choices about the blocks Claude Code adds on its own.'}), encoding='utf-8')
-    (folder/'hooks/hooks.json').write_text(encode({'modules': ['./register.ts']}), encoding='utf-8')
+        'description': 'Applies the owner\'s choices about the blocks Claude Code adds on its own.'}),
+        encoding='utf-8', newline='\n')
+    (folder/'hooks/hooks.json').write_text(encode({'modules': ['./register.ts']}), encoding='utf-8', newline='\n')
     (folder/'hooks/register.ts').write_text(
         CLAUDE_MOD.replace('__TARE_DROP__', json.dumps(drop)).replace('__TARE_READING__', json.dumps(tag))
         .replace('__TARE_RECORDING__', json.dumps(record))
         .replace('__TARE_FILL__', json.dumps(FILL))
-        .replace('__TARE_ATTACHMENTS__', json.dumps(attachments, sort_keys=True)), encoding='utf-8')
+        .replace('__TARE_ATTACHMENTS__', json.dumps(attachments, sort_keys=True)), encoding='utf-8', newline='\n')
     return folder
 
 
@@ -283,6 +297,14 @@ def _version(executable):
     return found[0]
 
 
+def _loopback_env(env):
+    """Ensure local loopback recorder traffic never detours through a host HTTP proxy."""
+    clean = {k: v for k, v in env.items() if k.upper() not in {'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'}}
+    clean['NO_PROXY'] = '127.0.0.1,localhost'
+    clean['no_proxy'] = '127.0.0.1,localhost'
+    return clean
+
+
 def read(endpoint, executable, *, choices=None, seconds=120):
     """What the installed CLI adds to tare's requests now: {'cli', 'cli_version', 'note', 'items': [{'id', 'title',
     'sent_as', 'controls', 'text'}]}. With choices, what it adds with them applied. ValueError when it cannot be read."""
@@ -290,8 +312,10 @@ def read(endpoint, executable, *, choices=None, seconds=120):
         return _read_claude(executable, choices or {}, seconds)
     if endpoint == 'cli://codex':
         return _read_codex(executable, choices or {}, seconds)
-    controls(endpoint, '')  # AGY: no zero-token reading, only its version, which says when a real one is due
-    return {'cli': 'AGY', 'cli_version': _version(executable), 'note': NOTES[endpoint], 'items': []}
+    if endpoint == 'cli://agy':
+        validate(endpoint, choices)
+        return _read_agy(executable, seconds)
+    controls(endpoint, '')  # raises ValueError for unknown endpoint
 
 
 def _claude_version(executable):
@@ -336,7 +360,7 @@ def _record_claude(executable, model, choices, seconds, keep, *, tag):
             # were the same in every request shape tare uses.
             body = cli_request({'model': model, 'tools': [],
                                 'messages': [{'role': 'user', 'content': READING_PROMPT}]}, native=True)
-            env = cli_env()
+            env = _loopback_env(cli_env())
             env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{server.server_address[1]}'
             argv, source, _ = claude_invocation(executable, root, body, env, validate('cli://claude', choices),
                                                 tag=tag)
@@ -461,9 +485,14 @@ def _real_claude(executable, model, choices, seconds):
             for name, block in blocks.items():
                 text = text.replace(block, f'<context {name}>')
             add(f'attachment:{record["type"]}', f'Attachment "{record["type"]}"', text)
-    return {'cli': 'Claude Code', 'cli_version': local['cli_version'], 'note': NOTES['cli://claude'], 'items': items,
-            'left_out': left_out, 'usage': {**(result.get('usage') or {}),
-                                            'total_cost_usd': result.get('total_cost_usd')}}
+    seen_ids = {item['id'] for item in items}
+    for key in claude_env_removals(choices):
+        # Official env switches suppress the block before the hook runs; count it as left out only if truly absent.
+        if key not in seen_ids and key not in left_out:
+            left_out.append(key)
+    return {'cli': 'Claude Code', 'cli_version': local['cli_version'], 'model': model, 'note': NOTES['cli://claude'],
+            'items': items, 'left_out': left_out, 'usage': {**(result.get('usage') or {}),
+                                                            'total_cost_usd': result.get('total_cost_usd')}}
 
 
 def _protobuf(data):
@@ -506,6 +535,34 @@ def _protobuf(data):
         return None
 
 
+def _build_agy_items(framed, request, tools, system, roots=(), *, extra_system=(), extra_request=()):
+    norm_sys = system.replace('\r\n', '\n')
+    asked, added = request.split('</USER_REQUEST>', 1)
+    items = [{'id': 'system:frame', 'title': 'Frame around tare\'s system text', 'sent_as': 'system text',
+              'text': framed.replace(norm_sys, '<tare\'s system text>')}]
+    for idx, text in enumerate(extra_system, 1):
+        items.append({'id': f'system:extra:{idx}', 'title': f'Extra system block {idx}',
+                      'sent_as': 'system text', 'text': text})
+    items.append({'id': 'request:frame', 'title': 'Frame around tare\'s request', 'sent_as': 'user message',
+                  'text': asked.split('<USER_REQUEST>', 1)[0] + '<USER_REQUEST>\n<tare\'s request>\n</USER_REQUEST>'})
+    # The model the call chose is named in the settings block: a placeholder, so readings with any model agree.
+    combined_added = '\n'.join([added, *extra_request])
+    combined_added = re.sub(r'(`Model Selection` from .+? to ).+?(\. )', r'\1<model name>\2', combined_added)
+    for tag, inner in re.findall(r'<([A-Z_]+)>\n?(.*?)\n?</\1>', combined_added, re.S):
+        items.append({'id': f'request:{tag}', 'title': f'Block <{tag}> after tare\'s request',
+                      'sent_as': 'user message, after tare\'s request', 'text': inner})
+    # Any untagged extra text beyond tare's request and tagged blocks is still surfaced so nothing is silently hidden.
+    residual = re.sub(r'<([A-Z_]+)>\n?(.*?)\n?</\1>', '', combined_added, flags=re.S).strip()
+    if residual:
+        items.append({'id': 'request:extra:1', 'title': 'Extra text after tare\'s request',
+                      'sent_as': 'user message, after tare\'s request', 'text': residual})
+    for name, description, schema in dict.fromkeys(tools):
+        items.append({'id': f'tool:{name}', 'title': f'Tool "{name}"', 'sent_as': 'tool definition',
+                      # finish carries tare's response schema; only its description is AGY's
+                      'text': description if name == 'finish' or not schema else f'{description}\n\nParameters: {schema}'})
+    return [{**item, 'controls': (), 'text': normalized(item['text'], roots)} for item in items]
+
+
 def agy_items(record, system, roots=()):
     """The blocks AGY added in one generation record (gen_metadata.data of its conversation store): the frame
     around tare's system text, the blocks after tare's request (`request:<TAG>`) and its tools (`tool:<name>`)."""
@@ -533,21 +590,110 @@ def agy_items(record, system, roots=()):
     request = next((t for t in texts if '</USER_REQUEST>' in t), None)
     if framed is None or request is None:
         raise ValueError('AGY could not be read: its record of the call lacks tare\'s system text or request.')
-    asked, added = request.split('</USER_REQUEST>', 1)
-    items = [{'id': 'system:frame', 'title': 'Frame around tare\'s system text', 'sent_as': 'system text',
-              'text': framed.replace(system.replace('\r\n', '\n'), '<tare\'s system text>')},
-             {'id': 'request:frame', 'title': 'Frame around tare\'s request', 'sent_as': 'user message',
-              'text': asked.split('<USER_REQUEST>', 1)[0] + '<USER_REQUEST>\n<tare\'s request>\n</USER_REQUEST>'}]
-    # The model the call chose is named in the settings block: a placeholder, so readings with any model agree.
-    added = re.sub(r'(`Model Selection` from .+? to ).+?(\. )', r'\1<model name>\2', added)
-    for tag, inner in re.findall(r'<([A-Z_]+)>\n?(.*?)\n?</\1>', added, re.S):
-        items.append({'id': f'request:{tag}', 'title': f'Block <{tag}> after tare\'s request',
-                      'sent_as': 'user message, after tare\'s request', 'text': inner})
-    for name, description, schema in dict.fromkeys(tools):
-        items.append({'id': f'tool:{name}', 'title': f'Tool "{name}"', 'sent_as': 'tool definition',
-                      # finish carries tare's response schema; only its description is AGY's
-                      'text': description if name == 'finish' else f'{description}\n\nParameters: {schema}'})
-    return [{**item, 'controls': (), 'text': normalized(item['text'], roots)} for item in items]
+    return _build_agy_items(framed, request, tools, system, roots)
+
+
+def agy_request_items(recorded, system, roots=()):
+    """The blocks AGY added in one recorded Gemini generateContent request body (zero-token loopback reading)."""
+    if not isinstance(recorded, dict):
+        raise ValueError('AGY could not be read: recorded request must be a JSON object.')
+    norm_sys = system.replace('\r\n', '\n')
+    sys_parts = [
+        p['text'].replace('\r\n', '\n')
+        for p in ((recorded.get('systemInstruction') or {}).get('parts') or [])
+        if isinstance(p, dict) and isinstance(p.get('text'), str) and p['text'].strip()
+    ]
+    framed = next((t for t in sys_parts if '<System Prompt>' in t and norm_sys in t), None)
+    extra_system = [t for t in sys_parts if t is not framed]
+
+    content_parts = [
+        p['text'].replace('\r\n', '\n')
+        for entry in (recorded.get('contents') or []) if isinstance(entry, dict)
+        for p in (entry.get('parts') or [])
+        if isinstance(p, dict) and isinstance(p.get('text'), str) and p['text'].strip()
+    ]
+    request = next((t for t in content_parts if '</USER_REQUEST>' in t), None)
+    extra_request = [t for t in content_parts if t is not request]
+
+    if framed is None or request is None:
+        raise ValueError('AGY could not be read: its request lacks tare\'s system text or request.')
+
+    tools = []
+    for group in recorded.get('tools') or []:
+        if not isinstance(group, dict):
+            continue
+        for fd in group.get('functionDeclarations') or []:
+            if not isinstance(fd, dict) or not isinstance(fd.get('name'), str):
+                continue
+            name = fd['name']
+            description = str(fd.get('description') or '')
+            raw_schema = fd.get('parametersJsonSchema') if 'parametersJsonSchema' in fd else fd.get('parameters')
+            schema_text = encode(raw_schema) if isinstance(raw_schema, dict) else (str(raw_schema) if raw_schema else '')
+            tools.append((name, description, schema_text))
+    return _build_agy_items(framed, request, tools, system, roots,
+                            extra_system=extra_system, extra_request=extra_request)
+
+
+def _read_agy(executable, seconds):
+    """Read what AGY adds with zero tokens: run AGY in Gemini API-key mode (isolated temp home, placeholder key)
+    against a local 127.0.0.1 recorder that refuses every request, so nothing leaves the machine and no conversation
+    is written to the owner's AGY history."""
+    from .native_cli import agy_invocation, cli_env, cli_request
+    version = _version(executable)
+    kept = []
+
+    class Recorder(BaseHTTPRequestHandler):
+        def do_POST(self):
+            # Content-Length only frames the body: no other header is read, and none is kept.
+            raw = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            path_only = self.path.split('?')[0]
+            if path_only.endswith((':generateContent', ':streamGenerateContent')):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        kept.append(parsed)
+                except ValueError:
+                    pass
+            reply = b'{"error":{"code":400,"message":"tare reading only","status":"INVALID_ARGUMENT"}}'
+            self.send_response(400)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Recorder)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with tempfile.TemporaryDirectory(prefix='tare-reading-') as folder:
+            root = Path(folder)
+            call_dir = root/'call'
+            call_dir.mkdir()
+            fake_home = root/'home'
+            fake_home.mkdir()
+            body = cli_request({'model': 'gemini-3.8-flash-low', 'effort': 'low',
+                                'messages': [{'role': 'user', 'content': READING_PROMPT}]}, structured=True)
+            argv, source = agy_invocation(executable, call_dir, body, seconds)
+            argv += ['--settings', encode({'modelProvider': 'gemini'})]
+            env = _loopback_env(cli_env())
+            env['GOOGLE_GEMINI_BASE_URL'] = f'http://127.0.0.1:{server.server_address[1]}'
+            env['GEMINI_API_KEY'] = 'tare-reading-only'
+            env['HOME'] = str(fake_home)
+            env['USERPROFILE'] = str(fake_home)
+            env['XDG_CONFIG_HOME'] = str(fake_home/'.config')
+            env['XDG_DATA_HOME'] = str(fake_home/'.local'/'share')
+            env['XDG_STATE_HOME'] = str(fake_home/'.local'/'state')
+            run_pipe_process(argv, cwd=call_dir, env=env, timeout=seconds, stdin=source.encode('utf-8'),
+                             max_output=4*1024*1024, on_stdout=lambda chunk: None, completed=lambda: bool(kept))
+    finally:
+        server.shutdown()
+        server.server_close()
+    if not kept:
+        raise ValueError('AGY sent no request to read.')
+    return {'cli': 'AGY', 'cli_version': version, 'note': NOTES['cli://agy'],
+            'items': agy_request_items(kept[0], body['system'], [root, call_dir, fake_home])}
 
 
 def _real_agy(executable, model, seconds):
@@ -586,7 +732,7 @@ def _real_agy(executable, model, seconds):
         if not found:
             raise ValueError('AGY could not be read: the call left no record of its own.')
         items = agy_items(found[0], body['system'], [root])
-    return {'cli': 'AGY', 'cli_version': version, 'note': NOTES['cli://agy'], 'items': items,
+    return {'cli': 'AGY', 'cli_version': version, 'model': model, 'note': NOTES['cli://agy'], 'items': items,
             'usage': result.get('usage')}
 
 
