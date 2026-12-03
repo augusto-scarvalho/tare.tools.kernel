@@ -418,9 +418,9 @@ def test_a_real_claude_reading_records_each_piece_and_says_which_the_local_readi
                                                  {'name': 'currentDate', 'text': "Today's date is 2026-11-12."}]},
                   {'kind': 'attachment', 'type': 'session_context',
                    'text': 'As you answer, use this context:\n# userEmail\n' + email + '\n\nAttached by Claude Code.'},
-                  {'kind': 'attachment', 'type': 'date', 'text': "Today's date is 2026-11-12."},
-                  {'kind': 'attachment', 'type': 'total_tokens_reminder',
-                   'text': None if '"total_tokens_reminder": null' in source else reminder}]
+                  {'kind': 'attachment', 'type': 'date', 'text': "Today's date is 2026-11-12."}]
+        if options['env'].get('CLAUDE_CODE_TOTAL_TOKENS_REMINDER') != 'off':
+            pieces.append({'kind': 'attachment', 'type': 'total_tokens_reminder', 'text': reminder})
         (root/'guidance-record').mkdir()
         for number, piece in enumerate(pieces, 1):
             (root/'guidance-record'/f'{number}.json').write_text(json.dumps(piece), encoding='utf-8')
@@ -437,6 +437,7 @@ def test_a_real_claude_reading_records_each_piece_and_says_which_the_local_readi
         'context:userEmail': 'same', 'attachment:session_context': 'same', 'attachment:date': 'same',
         'attachment:total_tokens_reminder': 'absent'}
     assert items['attachment:total_tokens_reminder']['text'] == '<total_tokens><tokens> tokens left</total_tokens>'
+    assert value['model'] == 'claude-haiku-5-5'
     assert value['usage'] == {'output_tokens': 4, 'total_cost_usd': 0.001} and len(real) == 1
     removed = vendor_guidance.read_real('cli://claude', str(tmp_path/'claude.exe'), model='claude-haiku-5-5',
                                         choices={'attachment:total_tokens_reminder': None})
@@ -510,10 +511,9 @@ def test_a_real_agy_reading_opens_only_the_conversation_its_call_reported(tmp_pa
                 {'event': 'result', 'result': {'status': 'SUCCESS', 'usage': {'total_tokens': 758}}}]
         return PHYSICAL, '\n'.join(json.dumps(r) for r in rows).encode(), b''
     monkeypatch.setattr(vendor_guidance, 'run_pipe_process', process)
-    local = vendor_guidance.read('cli://agy', str(tmp_path/'agy.exe'))  # no tokens: only its version
-    assert (local['cli_version'], local['items']) == ('1.5.7', []) and not list(store.iterdir())
     value = vendor_guidance.read_real('cli://agy', str(tmp_path/'agy.exe'), model='gemini-3.8-flash-low')
-    assert value['cli_version'] == '1.5.7' and value['usage'] == {'total_tokens': 758}
+    assert value['cli_version'] == '1.5.7' and value['model'] == 'gemini-3.8-flash-low'
+    assert value['usage'] == {'total_tokens': 758}
     assert 'tool:manage_task' in {i['id'] for i in value['items']}
     ours[0] = '1f1e1d1c-1b1a-1918-1716-151413121110'  # the call reports a conversation AGY never wrote
     with pytest.raises(ValueError, match='no record of its own'):
@@ -547,3 +547,110 @@ def test_the_codex_reading_lists_the_installed_skills_as_exec_does_without_login
         'skills/linked-project/.claude-plugin/plugin.json', 'skills/linked-project/SKILL.md',
         'skills/linked-project/agents/openai.yaml']  # no project file
     assert 'config.toml' not in seen[0] and 'auth.json' not in seen[0]  # no login, no owner's configuration
+
+
+def test_reading_agy_runs_zero_token_loopback_with_isolated_home_and_strips_proxies(tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.request
+    monkeypatch.setenv('HTTP_PROXY', 'http://proxy.invalid:8080')
+    monkeypatch.setenv('HTTPS_PROXY', 'http://proxy.invalid:8080')
+    monkeypatch.setenv('GEMINI_API_KEY', 'real-secret-must-be-cleared')
+    real_home = tmp_path/'real-home'
+    real_home.mkdir()
+    monkeypatch.setattr(Path, 'home', lambda: real_home)
+
+    def process(argv, **options):
+        if argv[-1] == '--version':
+            return PHYSICAL, b'1.5.22', b''
+        env = options['env']
+        assert '--settings' in argv
+        assert json.loads(argv[argv.index('--settings') + 1]) == {'modelProvider': 'gemini'}
+        assert env['GEMINI_API_KEY'] == 'tare-reading-only'
+        assert env['GOOGLE_GEMINI_BASE_URL'].startswith('http://127.0.0.1:')
+        assert Path(env['HOME']) != real_home and Path(env['USERPROFILE']) != real_home
+        assert 'HTTP_PROXY' not in env and 'HTTPS_PROXY' not in env
+        assert '127.0.0.1' in env['NO_PROXY']
+        agent_bytes = (options['cwd']/'.agents/agents/tare-inference/agent.md').read_bytes()
+        assert b'\r\n' not in agent_bytes  # LF line endings on Windows too
+        system = agent_bytes.decode('utf-8').split('---\n')[-1]
+        payload = {
+            'systemInstruction': {'parts': [{'text': '<System Prompt>\n' + system + '\n</System Prompt>'}]},
+            'contents': [{'role': 'user', 'parts': [{'text': (
+                '<USER_REQUEST>\n{"conversation_records":[]}\n</USER_REQUEST>\n'
+                '<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-03T09:13:39-03:00.\n</ADDITIONAL_METADATA>\n'
+                '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.8 Flash (Low). '
+                'No need to comment.\n</USER_SETTINGS_CHANGE>'
+            )}]}],
+            'tools': [{'functionDeclarations': [
+                {'name': 'finish', 'description': 'End your task.', 'parametersJsonSchema': {'type': 'object'}},
+                {'name': 'manage_task', 'description': 'Manage background tasks.',
+                 'parametersJsonSchema': {'type': 'object', 'required': ['Action']}},
+            ]}],
+        }
+        req = urllib.request.Request(
+            env['GOOGLE_GEMINI_BASE_URL'] + '/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse',
+            data=json.dumps(payload).encode(),
+            headers={'x-goog-api-key': 'never-kept'},
+            method='POST',
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10)
+        assert refused.value.code == 400 and options['completed']() is True
+        return PHYSICAL | {'protocol_complete': True}, b'', b''
+
+    monkeypatch.setattr(vendor_guidance, 'run_pipe_process', process)
+    value = vendor_guidance.read('cli://agy', str(tmp_path/'agy.exe'))
+    assert value['cli'] == 'AGY' and value['cli_version'] == '1.5.22'
+    assert not list(real_home.iterdir())
+    assert 'never-kept' not in json.dumps(value) and 'real-secret-must-be-cleared' not in json.dumps(value)
+    items = {item['id']: item for item in value['items']}
+    assert list(items) == ['system:frame', 'request:frame', 'request:ADDITIONAL_METADATA',
+                           'request:USER_SETTINGS_CHANGE', 'tool:finish', 'tool:manage_task']
+    assert items['system:frame']['text'] == "<System Prompt>\n<tare's system text>\n</System Prompt>"
+    assert items['request:ADDITIONAL_METADATA']['text'] == 'The current local time is: <local time>.'
+    assert 'from None to <model name>. No need' in items['request:USER_SETTINGS_CHANGE']['text']
+    assert items['tool:finish']['text'] == 'End your task.'
+    assert items['tool:manage_task']['text'] == 'Manage background tasks.\n\nParameters: {"required":["Action"],"type":"object"}'
+    assert all(item['controls'] == () for item in items.values())
+    with pytest.raises(ValueError, match='lacks tare'):
+        vendor_guidance.agy_request_items({'systemInstruction': {'parts': [{'text': 'no frame'}]}}, 'sys')
+
+
+@pytest.mark.parametrize('codec', ['claude-native', 'claude-plain', 'claude-summary', 'claude-toolless',
+                                   'claude-structured'])
+def test_claude_total_tokens_reminder_removal_uses_official_env_without_mod_or_hooks(tmp_path, monkeypatch, codec):
+    choices = {'attachment:total_tokens_reminder': None}
+    # Does NOT even require --plugin-dir when only the official env switch is used
+    seen = dispatched(tmp_path, monkeypatch, codec, version=CLAUDE_MEASURED,
+                      switches=native_cli.CLI_SWITCHES['cli://claude'], vendor_guidance=choices)
+    assert seen['env']['CLAUDE_CODE_TOTAL_TOKENS_REMINDER'] == 'off'
+    assert '--plugin-dir' not in seen['argv']
+    assert not any(k.startswith('tare-guidance/') for k in seen['files'])
+    settings = json.loads(seen['argv'][seen['argv'].index('--settings') + 1])
+    if codec != 'claude-native':
+        assert settings.get('disableAllHooks') is True
+    assert seen['receipt']['vendor_guidance'] == {
+        'choices': {'attachment:total_tokens_reminder': 'remove'},
+        'sha256': sha(choices),
+        'hooks_turned_on': False,
+        'env_switches': ['CLAUDE_CODE_TOTAL_TOKENS_REMINDER'],
+    }
+    # Replacing total_tokens_reminder with custom text still uses the hooks mod (never sets env=off)
+    replaced = dispatched(tmp_path/'replace', monkeypatch, codec, version=CLAUDE_MEASURED,
+                          switches=WITH_MOD, vendor_guidance={'attachment:total_tokens_reminder': 'Custom budget.'})
+    assert 'CLAUDE_CODE_TOTAL_TOKENS_REMINDER' not in replaced['env']
+    assert '--plugin-dir' in replaced['argv']
+    assert '"total_tokens_reminder": "Custom budget."' in replaced['files']['tare-guidance/hooks/register.ts']
+
+
+def test_prepare_agy_writes_agent_md_with_lf_newlines_and_cli_env_clears_switches(tmp_path, monkeypatch):
+    native_cli.prepare_agy(tmp_path/'agy-root', 'Line 1\nLine 2')
+    raw = (tmp_path/'agy-root/.agents/agents/tare-inference/agent.md').read_bytes()
+    assert b'\r\n' not in raw
+    assert b'---\nLine 1\nLine 2' in raw
+
+    monkeypatch.setenv('CLAUDE_CODE_TOTAL_TOKENS_REMINDER', 'off')
+    monkeypatch.setenv('GOOGLE_GEMINI_BASE_URL', 'http://127.0.0.1:9999')
+    env = native_cli.cli_env()
+    assert 'CLAUDE_CODE_TOTAL_TOKENS_REMINDER' not in env
+    assert 'GOOGLE_GEMINI_BASE_URL' not in env

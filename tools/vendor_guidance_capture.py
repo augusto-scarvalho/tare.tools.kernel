@@ -1,6 +1,6 @@
 """Read what a vendor CLI adds to tare's requests (docs/VENDOR_GUIDANCE.md).
 
-  python tools/vendor_guidance_capture.py claude|codex <executable> [choices]          no tokens
+  python tools/vendor_guidance_capture.py claude|codex|agy <executable> [choices]      no tokens
   python tools/vendor_guidance_capture.py real claude|agy <executable> <model> [choices] one small real call
   python tools/vendor_guidance_capture.py models <claude executable> <alias>...         no tokens
 
@@ -34,6 +34,7 @@ if __name__ == '__main__':
         vendor, executable, *rest = args
         value = read('cli://' + vendor, executable, choices=json.loads(rest[0]) if rest else None)
     print(f'{value["cli"]} {value["cli_version"]} read in {time.monotonic() - started:.1f} s'
+          + (f' · model {value["model"]}' if value.get('model') else '')
           + (f' · usage {value["usage"]}' if 'usage' in value else '')
           + (f' · left out {value["left_out"]}' if value.get('left_out') else ''))
     for item in value['items']:

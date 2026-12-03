@@ -491,7 +491,7 @@ def prepare_agy(root, system, *, allow_finish=False):
         # boundary hooks, and the run ends unconfirmed (one live run, 2026-10-04).
         'tools: [finish]\nexcludeDefaultComponents: true\nmainAgent: true\nsubagent: false\n'
         'commandExecutionPolicy: "off"\nplugins:\n  - ../../plugins/tare-inference\n---\n'+system,
-        encoding='utf-8')
+        encoding='utf-8', newline='\n')
     hook = Path(__file__).with_name('native_cli_hook.py').resolve()
     def command(phase):
         extra = ['--allow-finish'] if phase == 'tool' and allow_finish else []
@@ -829,9 +829,9 @@ def decode_claude_native(rows, hooks, model, tools):
 CLEARED_ENVIRONMENT = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
                        'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
                        'CLAUDE_CODE_USE_FOUNDRY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
-                       'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY',
+                       'GOOGLE_GEMINI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY',
                        'CLAUDE_CODE_EFFORT_LEVEL', 'CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING',
-                       'MAX_THINKING_TOKENS')
+                       'CLAUDE_CODE_TOTAL_TOKENS_REMINDER', 'MAX_THINKING_TOKENS')
 
 
 def cli_env():
@@ -840,8 +840,10 @@ def cli_env():
 
 def claude_invocation(executable, root, body, env, guidance, *, tag=False, record=False):
     """Tare's Claude Code command for one request: (argv, stdin text, whether hooks were turned on for a mod). The
-    owner's choices (vendor_guidance.py), and for a reading the block marks or the record of every piece, travel as a
-    mod; env is completed here."""
+    owner's choices (vendor_guidance.py) use official env switches where available (e.g.
+    CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off) and travel as a mod otherwise; for a reading the block marks or the record
+    of every piece also travel as a mod; env is completed here."""
+    from .vendor_guidance import claude_env_removals, claude_mod
     mcp, settings = {'mcpServers': {}}, {'disableAllHooks': True, 'enabledPlugins': {}}
     if body.get('native_tools'):
         # Built-in tools stay disabled and user settings unread; only Tare's declaration-only
@@ -858,11 +860,15 @@ def claude_invocation(executable, root, body, env, guidance, *, tag=False, recor
         settings = {'enabledPlugins': {}, 'hooks': {'PreToolUse': [{'matcher': '*', 'hooks': [
             {'type': 'command', 'command': command}]}]}}
         env['ENABLE_TOOL_SEARCH'] = 'false'
-    modded = bool(guidance) or tag or record
+    env_removals = claude_env_removals(guidance)
+    for var, value in env_removals.values():
+        env[var] = value
+    mod_guidance = {k: v for k, v in (guidance or {}).items() if k not in env_removals}
+    modded = bool(mod_guidance) or tag or record
     # The mod's hooks run only with hooks on. Turning them on also runs the hooks of the plugins Claude Code builds
     # in, which neither --setting-sources '' nor enabledPlugins {} excludes (2.1.322: cc-plugin-agents-md,
     # -telemetry, -privacy, -plugin-authoring). The native codec with tools already runs them on every call; calls
-    # without tools (summaries, plain text) take that exposure only while the owner has a Claude choice saved.
+    # without tools (summaries, plain text) take that exposure only while the owner has a mod-backed Claude choice.
     # Measured on 2.1.322: with hooks on, the request was otherwise unchanged (tools/vendor_guidance_capture.py).
     turned_on = modded and bool(settings.pop('disableAllHooks', False))
     argv = [executable, '-p', '--model', body['model'], '--effort', body['effort'],
@@ -874,8 +880,7 @@ def claude_invocation(executable, root, body, env, guidance, *, tag=False, recor
     if 'response_schema' in body:
         argv += ['--json-schema', encode(body['response_schema']), '--max-turns', '2']
     if modded:
-        from .vendor_guidance import claude_mod
-        argv += ['--plugin-dir', str(claude_mod(root, guidance or {}, tag=tag, record=record))]
+        argv += ['--plugin-dir', str(claude_mod(root, mod_guidance, tag=tag, record=record))]
     from .native_cli_claude import input_record
     return argv, encode(input_record(body)) + '\n', turned_on
 
@@ -1260,13 +1265,17 @@ class VendorCliClient:
                     receipt['minimum_client_version'] = minimum
                     raise ModelFailure('CLI_INCOMPATIBLE_VERSION', not_started=True)
                 guided = bool(self.vendor_guidance)
+                claude_env_switches = {}
+                claude_needs_mod = False
                 if guided:
-                    from .vendor_guidance import CLAUDE_GUIDANCE_MINIMUM, receipt as guidance_receipt
+                    from .vendor_guidance import CLAUDE_GUIDANCE_MINIMUM, claude_env_removals, receipt as guidance_receipt
                     receipt['vendor_guidance'] = guidance_receipt(self.vendor_guidance)
-                    if (self.endpoint == 'cli://claude'
-                            and version_tuple(actual) < version_tuple(CLAUDE_GUIDANCE_MINIMUM)):
-                        receipt['vendor_guidance']['minimum_client_version'] = CLAUDE_GUIDANCE_MINIMUM
-                        raise ModelFailure('CLI_GUIDANCE_UNSUPPORTED', not_started=True)
+                    if self.endpoint == 'cli://claude':
+                        claude_env_switches = claude_env_removals(self.vendor_guidance)
+                        claude_needs_mod = any(k not in claude_env_switches for k in self.vendor_guidance)
+                        if version_tuple(actual) < version_tuple(CLAUDE_GUIDANCE_MINIMUM):
+                            receipt['vendor_guidance']['minimum_client_version'] = CLAUDE_GUIDANCE_MINIMUM
+                            raise ModelFailure('CLI_GUIDANCE_UNSUPPORTED', not_started=True)
                 if (self.endpoint in CLI_SWITCHES
                         and actual not in self._checked_versions):
                     help_args = ['exec', '--help'] if self.endpoint == 'cli://codex' else ['--help']
@@ -1275,9 +1284,9 @@ class VendorCliClient:
                         max_output=128*1024)
                     help_text = (help_raw + b'\n' + help_errors).decode('utf-8')
                     switches = set(re.findall(r'--[a-z][a-z-]*', help_text))
-                    # The owner's Claude choices travel as a mod: without --plugin-dir they cannot be applied.
+                    # Mod-backed Claude choices require --plugin-dir; env-only removals need no mod.
                     required = CLI_SWITCHES[self.endpoint] | (
-                        {'--plugin-dir'} if guided and self.endpoint == 'cli://claude' else set())
+                        {'--plugin-dir'} if claude_needs_mod else set())
                     missing = sorted(required - switches)
                     if not probe['cleanup_verified']:
                         receipt['cleanup_verified'] = False
@@ -1338,6 +1347,9 @@ class VendorCliClient:
                                                                 self.vendor_guidance)
                     if guided:
                         receipt['vendor_guidance']['hooks_turned_on'] = turned_on
+                        if claude_env_switches:
+                            receipt['vendor_guidance']['env_switches'] = sorted(
+                                var for var, _ in claude_env_switches.values())
                 else:
                     from .native_cli_codex import prepare, unproved_removals, user_instructions
                     present = user_instructions(env)
@@ -1423,7 +1435,7 @@ class VendorCliClient:
                     response = decode_agy(rows, hooks, body['model'], structured='response_schema' in body,
                                           allow_finish=agy_allow_finish)
                 elif self.endpoint == 'cli://claude':
-                    if guided:  # 2.1.322's init row lists loaded plugins by name; it says nothing of their hooks
+                    if claude_needs_mod:  # 2.1.322's init row lists loaded plugins by name; it says nothing of their hooks
                         initial = [r for r in rows if r.get('type') == 'system' and r.get('subtype') == 'init']
                         receipt['vendor_guidance']['mod_listed_at_init'] = (any(
                             isinstance(p, dict) and p.get('name') == 'tare-guidance'
