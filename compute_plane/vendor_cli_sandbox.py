@@ -284,8 +284,15 @@ def build_vendor_cli_policy(
     compute_dir = Path(__file__).resolve().parent
 
     # Executable install root: if binary lives in `<pkg>/bin/<name>`, admit `<pkg>` RO for sibling DLLs/assets,
-    # unless `<pkg>` would climb to volume root, user home, or shared temp directory.
-    never_climb = {home.resolve(strict=False), Path(tempfile.gettempdir()).resolve(strict=False)}
+    # unless `<pkg>` would climb to volume root, user home, ~/.local, or shared temp/system directories.
+    home_real = home.resolve(strict=False)
+    never_climb = {
+        home_real,
+        home_real / '.local',
+        home_real / '.cargo',
+        Path('/usr/local'),
+        Path(tempfile.gettempdir()).resolve(strict=False),
+    }
 
     def _exe_scope(path: Path) -> Path:
         parent = path.parent
@@ -372,8 +379,13 @@ def build_vendor_cli_policy(
     if sys.platform == 'linux':
         from .linux_bwrap import BwrapPolicy, SYSTEM_ROOTS
         ro_list = list(SYSTEM_ROOTS)
-        exe_raw_ro = _exe_scope(exe_raw) if exe_raw.is_absolute() and exe_raw.parent.exists() else None
-        for cand in (exe_raw_ro, exe_ro, Path(sys.base_prefix), Path(sys.prefix), compute_dir):
+        # On systemd-resolved / NetworkManager hosts, /etc/resolv.conf symlinks into /run/...;
+        # bind only that resolved file RO so DNS works in bwrap without exposing /run sockets.
+        resolv_real = _safe_existing_real(Path('/etc/resolv.conf'))
+        if resolv_real and not any(resolv_real == r or resolv_real.startswith(r + '/') for r in SYSTEM_ROOTS):
+            ro_list.append(resolv_real)
+        exe_raw_dir = exe_raw.parent if exe_raw.is_absolute() and exe_raw.parent.exists() else None
+        for cand in (exe_raw_dir, exe_ro, Path(sys.base_prefix), Path(sys.prefix), compute_dir):
             if cand is None:
                 continue
             real = _safe_existing_real(cand)

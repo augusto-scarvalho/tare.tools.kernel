@@ -136,9 +136,12 @@ def test_build_vendor_cli_policy_isolates_credentials_and_other_vendors(tmp_path
     custom_codex.mkdir()
     monkeypatch.setenv('CODEX_HOME', str(custom_codex))
 
-    # Place fake binary directly under home/bin to verify exe_ro never climbs to $HOME.
-    bin_dir = home / 'bin'
-    bin_dir.mkdir()
+    # Place fake binary under home/.local/bin to verify exe_ro never climbs to $HOME or ~/.local.
+    local_dir = home / '.local'
+    bin_dir = local_dir / 'bin'
+    bin_dir.mkdir(parents=True)
+    unrelated_share = local_dir / 'share' / 'unrelated-app'
+    unrelated_share.mkdir(parents=True)
     fake_exe = bin_dir / ('cli.exe' if os.name == 'nt' else 'cli')
     fake_exe.write_bytes(b'fake')
 
@@ -156,6 +159,8 @@ def test_build_vendor_cli_policy_isolates_credentials_and_other_vendors(tmp_path
     denied_norm = {norm(p) for p in claude_policy.denied}
 
     assert norm(str(home.resolve())) not in ro_norm
+    assert norm(str(local_dir.resolve())) not in ro_norm
+    assert norm(str(bin_dir.resolve())) in ro_norm
     assert norm(str((home / '.claude').resolve())) in rw_norm
     assert norm(str((home / '.codex').resolve())) not in rw_norm
     assert norm(str((home / '.gemini').resolve())) not in rw_norm
@@ -292,22 +297,20 @@ def test_linux_bwrap_host_egress_run_pipe_process_masks_secrets_and_blocks_vsock
     outside_file = outside / 'secret.txt'
     outside_file.write_text('OUTSIDE_SECRET\n', encoding='utf-8')
 
-    ro = list(linux_bwrap.SYSTEM_ROOTS)
-    for cand in (Path(sys.base_prefix).resolve(), Path(sys.prefix).resolve(), Path(sys.executable).parent):
-        s = str(cand)
-        if s not in ro and s != '/':
-            ro.append(s)
-    policy = linux_bwrap.BwrapPolicy(
-        tuple(ro), (str(work),), (str(secret_dir), str(other_vendor)),
-        network_mode='host-egress',
+    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(work), 'TMPDIR': str(work)}
+    policy = vendor_cli_sandbox.build_vendor_cli_policy(
+        'cli://codex', executable=sys.executable, root=work, env=env,
     )
-    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'TMPDIR': str(work)}
     profile = linux_bwrap.LinuxBwrapProfile(policy, cwd=str(work), environment=env)
 
     script = (
         'import errno, json, os, socket, sys\n'
         'out = {"stdin": sys.stdin.read()}\n'
         f'out["outside_exists"] = os.path.exists({str(outside_file)!r})\n'
+        'try:\n'
+        '    out["resolv_readable"] = len(open("/etc/resolv.conf").read()) > 0\n'
+        'except OSError as exc:\n'
+        '    out["resolv_readable"] = f"ERR:{exc}"\n'
         f'for label, path in [("ssh", {str(secret_key)!r}), ("claude", {str(other_file)!r})]:\n'
         '    try:\n'
         '        open(path).read()\n'
@@ -335,6 +338,8 @@ def test_linux_bwrap_host_egress_run_pipe_process_masks_secrets_and_blocks_vsock
     payload = json.loads(stdout.decode('utf-8'))
     assert payload['stdin'] == 'hello-bwrap\n'
     assert payload['outside_exists'] is False
+    if Path('/etc/resolv.conf').exists():
+        assert payload['resolv_readable'] is True
     assert payload['ssh'] == 'EACCES'
     assert payload['claude'] == 'EACCES'
     assert payload['vsock'] == 'EPERM'
