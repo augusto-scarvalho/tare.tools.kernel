@@ -22,6 +22,12 @@ from tare_tools_agent_runtime import ConversationRejected, ModelFailure
 from .managed_process import run_pipe_process
 from .native_models import encode, INVALID_CLI_REPLY, MAX_REQUEST_BYTES, object_json, NativeTransportInterrupted
 from .native_counting import input_tokens
+from .vendor_cli_sandbox import (
+    build_vendor_cli_factory,
+    probe_vendor_cli_sandbox,
+    resolve_sandbox_mode,
+    strict_cli_env,
+)
 
 INSTRUCTIONS = (
     'You are the inference component of Tare. The caller owns the workflow and executes all tools. '
@@ -834,8 +840,8 @@ CLEARED_ENVIRONMENT = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE
                        'CLAUDE_CODE_TOTAL_TOKENS_REMINDER', 'MAX_THINKING_TOKENS')
 
 
-def cli_env():
-    return {k: v for k, v in os.environ.items() if k not in CLEARED_ENVIRONMENT}
+def cli_env(endpoint=None, *, temp_dir=None):
+    return strict_cli_env(endpoint, temp_dir=temp_dir)
 
 
 def claude_invocation(executable, root, body, env, guidance, *, tag=False, record=False):
@@ -888,11 +894,12 @@ def claude_invocation(executable, root, body, env, guidance, *, tag=False, recor
 class VendorCliClient:
     def __init__(self, endpoint, *, executable, version, timeout_seconds=120,
                  request_byte_limit=1024*1024, model_catalog=None, qualification=None, vendor_guidance=None,
-                 silence_seconds=None, **unused_transport):
+                 silence_seconds=None, sandbox_mode=None, **unused_transport):
         if (endpoint not in CLI_MINIMUM or not Path(executable).is_absolute()
                 or Path(executable).suffix.lower() in {'.cmd', '.bat'} or not version):
             raise ValueError('explicit vendor executable and reference version required')
         version_tuple(version)
+        self.sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         from .vendor_guidance import validate
         # The owner's choices about the blocks this CLI adds on its own (vendor_guidance.py). None or {} sends
         # exactly what tare sent before they existed; AGY offers nothing to choose, so any choice is refused here.
@@ -962,6 +969,95 @@ class VendorCliClient:
     def close(self):
         self._reset_agy_resume()
         self._reset_codex_resume()
+
+    def _run_cli_process(self, argv, *, cwd, env, receipt, **kwargs):
+        """Run one vendor CLI subprocess under the configured OS transport sandbox mode ('auto' | 'required' | 'off')."""
+        mode = self.sandbox_mode
+        if mode == 'off':
+            receipt['cli_confinement'] = {
+                'mode': 'off', 'sandboxed': False, 'backend': None, 'network': None,
+                'policy_sha256': None, 'env_scrubbed': True, 'reason': 'disabled_by_config',
+            }
+            return run_pipe_process(argv, cwd=cwd, env=env, **kwargs)
+        probe = probe_vendor_cli_sandbox()
+        if not probe['available']:
+            receipt['cli_confinement'] = {
+                'mode': mode, 'sandboxed': False, 'backend': None, 'network': None,
+                'policy_sha256': None, 'env_scrubbed': True, 'reason': probe['reason'],
+            }
+            if mode == 'required':
+                raise ModelFailure('CLI_SANDBOX_UNAVAILABLE', not_started=True)
+            return run_pipe_process(argv, cwd=cwd, env=env, **kwargs)
+        launch_env = dict(env)
+        cli_tmp = Path(cwd) / 'tmp'
+        cli_tmp.mkdir(exist_ok=True)
+        for key in (('TEMP', 'TMP') if os.name == 'nt' else ('TEMP', 'TMP', 'TMPDIR')):
+            for existing in [k for k in launch_env if k.upper() == key]:
+                del launch_env[existing]
+            launch_env[key] = str(cli_tmp)
+        launch_argv = list(argv)
+        extra_ro: tuple[Path, ...] = ()
+        if os.name == 'nt' and self.endpoint == 'cli://codex' and '--cd' in launch_argv:
+            cd_idx = launch_argv.index('--cd')
+            if cd_idx + 1 < len(launch_argv):
+                # Permanently-empty stable directory for Codex --cd: preserves prompt cache without exposing sibling runs.
+                codex_empty = (Path(tempfile.gettempdir()) / 'tare-cli-empty')
+                codex_empty.mkdir(exist_ok=True)
+                codex_empty = codex_empty.resolve(strict=True)
+                launch_argv[cd_idx + 1] = str(codex_empty)
+                extra_ro = (codex_empty,)
+        try:
+            factory, info = build_vendor_cli_factory(
+                self.endpoint, executable=self.executable, root=cwd, env=launch_env,
+                **({'extra_read_only': extra_ro} if extra_ro else {}),
+            )
+        except (OSError, ValueError) as exc:
+            receipt['cli_confinement'] = {
+                'mode': mode, 'sandboxed': False, 'backend': None, 'network': None,
+                'policy_sha256': None, 'env_scrubbed': True, 'reason': f'sandbox_policy_error: {str(exc)[:180]}',
+            }
+            if mode == 'required':
+                raise ModelFailure('CLI_SANDBOX_UNAVAILABLE', not_started=True)
+            return run_pipe_process(argv, cwd=cwd, env=env, **kwargs)
+        if os.name == 'nt' and launch_argv and launch_argv[0] == self.executable:
+            resolved_exe = info.get('resolved_executable')
+            if resolved_exe and resolved_exe != launch_argv[0]:
+                launch_argv[0] = resolved_exe
+        confinement_meta = {
+            'mode': mode, 'sandboxed': True, 'backend': info['backend'], 'network': info['network'],
+            'policy_sha256': info['policy_sha256'], 'env_scrubbed': True, 'reason': None,
+        }
+        launched = [False]
+        if callable(factory):
+            class _TrackedFactory:
+                job_limits = getattr(factory, 'job_limits', None)
+
+                def __call__(self, *f_args, **f_kwargs):
+                    proc = factory(*f_args, **f_kwargs)
+                    launched[0] = True
+                    receipt['cli_confinement'] = confinement_meta
+                    return proc
+
+            wrapped_factory = _TrackedFactory()
+        else:
+            wrapped_factory = factory
+        try:
+            out = run_pipe_process(
+                launch_argv, cwd=cwd, env=launch_env, process_factory=wrapped_factory, **kwargs,
+            )
+        except (OSError, ValueError) as exc:
+            if launched[0]:
+                raise
+            receipt['cli_confinement'] = {
+                'mode': mode, 'sandboxed': False, 'backend': None, 'network': None,
+                'policy_sha256': None, 'env_scrubbed': True,
+                'reason': f'sandbox_launch_error: {str(exc)[:180]}',
+            }
+            if mode == 'required':
+                raise ModelFailure('CLI_SANDBOX_UNAVAILABLE', not_started=True) from None
+            return run_pipe_process(argv, cwd=cwd, env=env, **kwargs)
+        receipt['cli_confinement'] = confinement_meta
+        return out
 
     def _codex_resume_plan(self, body):
         """Return delta-resume plan when body appends to (or summarizes) the live Codex thread cursor, else None."""
@@ -1238,10 +1334,11 @@ class VendorCliClient:
         started_codex_tid = None
         env = None
         try:
-            root = self._agy_stable_root() if use_stable_agy else Path(ephemeral_dir.name)
+            root = (self._agy_stable_root() if use_stable_agy else Path(ephemeral_dir.name)).resolve(strict=True)
+            probe_env = cli_env(self.endpoint)
             try:
-                physical, raw, _ = run_pipe_process([self.executable, '--version'], cwd=root,
-                    timeout=min(10, timeout), cancelled=control.should_stop, max_output=8192)
+                physical, raw, _ = self._run_cli_process([self.executable, '--version'], cwd=root, env=probe_env,
+                    receipt=receipt, timeout=min(10, timeout), cancelled=control.should_stop, max_output=8192)
                 if not physical['cleanup_verified']:
                     receipt['cleanup_verified'] = False
                     raise NativeTransportInterrupted('CLI_CLEANUP_UNCONFIRMED', receipt)
@@ -1279,7 +1376,8 @@ class VendorCliClient:
                 if (self.endpoint in CLI_SWITCHES
                         and actual not in self._checked_versions):
                     help_args = ['exec', '--help'] if self.endpoint == 'cli://codex' else ['--help']
-                    probe, help_raw, help_errors = run_pipe_process([self.executable, *help_args], cwd=root,
+                    probe, help_raw, help_errors = self._run_cli_process([self.executable, *help_args], cwd=root,
+                        env=probe_env, receipt=receipt,
                         timeout=min(10, control.remaining_seconds()), cancelled=control.should_stop,
                         max_output=128*1024)
                     help_text = (help_raw + b'\n' + help_errors).decode('utf-8')
@@ -1314,9 +1412,12 @@ class VendorCliClient:
                 if self.endpoint == 'cli://codex':
                     from .native_cli_codex import discover
                     if actual not in self._codex_features:
-                        self._codex_features[actual] = discover(self.executable, root, control, run_pipe_process, receipt)
+                        self._codex_features[actual] = discover(
+                            self.executable, root, control,
+                            lambda a, **kw: self._run_cli_process(a, receipt=receipt, **kw), receipt,
+                        )
                     receipt['cli_feature_count'] = len(self._codex_features[actual])
-                env = cli_env()
+                env = cli_env(self.endpoint)
                 agy_allow_finish = False
                 codex_stateful = False
                 started_codex_tid = None
@@ -1360,7 +1461,8 @@ class VendorCliClient:
                         if actual not in self._codex_guidance:  # once per release, like its feature table
                             self._codex_guidance[actual] = unproved_removals(
                                 self.executable, root, body, self.model_catalog, self._codex_features[actual],
-                                self.vendor_guidance, control, run_pipe_process, receipt)
+                                self.vendor_guidance, control,
+                                lambda a, **kw: self._run_cli_process(a, receipt=receipt, **kw), receipt)
                         if self._codex_guidance[actual]:
                             receipt['vendor_guidance']['unproved'] = self._codex_guidance[actual]
                             raise ModelFailure('CLI_GUIDANCE_UNSUPPORTED', not_started=True)
@@ -1394,12 +1496,14 @@ class VendorCliClient:
                                         quiet=self.endpoint == 'cli://agy')
                                if self.silence_seconds is not None else None)
                     feeds = [f.feed for f in (completion, silence) if f is not None]
-                    physical, raw, errors = run_pipe_process(argv, cwd=root, env=env,
+                    physical, raw, errors = self._run_cli_process(argv, cwd=root, env=env, receipt=receipt,
                         timeout=min(timeout, control.remaining_seconds()), stdin=source.encode('utf-8'),
                         cancelled=control.should_stop, max_output=4*1024*1024,
                         **({'on_stdout': lambda chunk: [feed(chunk) for feed in feeds]} if feeds else {}),
                         **({'completed': completion.complete} if completion else {}),
                         **({'on_progress': silence} if silence else {}))
+                except ModelFailure:
+                    raise
                 except Exception:
                     receipt.update(started=None, cleanup_verified=False, remote_stop='unknown')
                     raise NativeTransportInterrupted('CLI_CLEANUP_UNCONFIRMED', receipt) from None

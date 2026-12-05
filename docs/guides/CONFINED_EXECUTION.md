@@ -209,3 +209,44 @@ command ends: a host that ends orphans should end only stamped processes still
 in that group, so a daemon the command detached on purpose (a build daemon other
 programs share) is spared.
 Windows needs neither: the Job Object kills the tree when tare's handle closes.
+
+## Vendor inference CLI transport sandbox (`vendor_cli_sandbox`)
+
+Official vendor inference CLIs (`cli://claude`, `cli://codex`, `cli://agy`) run
+through `VendorCliClient` (`compute_plane/native_cli.py`) with two transport
+layers on top of each CLI's own toolless/read-only switches and boundary hooks:
+
+1. **Strict environment allowlist (`strict_cli_env`)**: every vendor CLI call
+   (including `--version`, `--help`, and Codex feature/prompt-input probes)
+   receives only a minimal baseline environment (`PATH`, locale, proxy, CA cert
+   paths, ephemeral `TEMP`/`TMP`/`TMPDIR`, and that single vendor's own config
+   directory variable), stripping ambient cloud, VCS, package-registry,
+   database, provider-override, and cross-vendor variables on every platform.
+2. **OS process confinement (`TARE_VENDOR_CLI_SANDBOX=auto|required|off`)**:
+   - **Windows (`windows-mxc`, `network_mode='public-egress'`)**: `MxcPolicy`
+     admits read-only OS/runtime/CLI roots, read-write only for the ephemeral
+     request working directory and that single vendor's own state folder, and
+     explicitly denies user credential paths (`.ssh`, `.aws`, `.gnupg`, `.kube`,
+     `.docker`, `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `.git-credentials`) and
+     the other two vendors' state folders. Network policy grants `internetClient`
+     with WFP egress deny rules blocking loopback (`127.0.0.0/8`, `::1/128`),
+     RFC 1918 LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local /
+     IMDS (`169.254.0.0/16`, `fe80::/10`), Tailscale/CGNAT (`100.64.0.0/10`),
+     and IPv6 ULA (`fc00::/7`); inbound connections stay denied because
+     `internetClientServer` is never granted. Non-interactive Windows
+     sessions where Win32 DLL initialization inside MXC fails (`0xC0000142`) are
+     detected by `probe_vendor_cli_sandbox()`.
+   - **Linux (`linux-bwrap`, `network_mode='host-egress'`)**: `BwrapPolicy` omits
+     only `--unshare-net` so the vendor CLI can reach its HTTPS API while
+     retaining user/PID/IPC namespaces, `--cap-drop ALL`, `--disable-userns`,
+     `--remount-ro /`, `prlimit`, seccomp BPF (`AF_VSOCK`/`io_uring`/foreign
+     arch blocked with `EPERM`), strict mount allowlists, and mode-000 masks on
+     credential and cross-vendor paths. Linux unprivileged `bwrap` cannot filter
+     egress by destination CIDR without root/network-namespace proxy privileges,
+     so `network` is reported honestly as `host-egress`.
+
+In `auto` mode (default), `VendorCliClient` runs inside the OS sandbox whenever
+the real host probe succeeds and falls back honestly (`sandboxed: False`,
+`reason`, `env_scrubbed: True`) when unavailable. In `required` mode, any probe
+or policy failure refuses dispatch before launch with `CLI_SANDBOX_UNAVAILABLE`.
+Every call records its exact confinement status in `receipt['cli_confinement']`.

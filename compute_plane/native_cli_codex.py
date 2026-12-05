@@ -49,10 +49,13 @@ def _inspect(executable, args, cwd, env, control, run_process, receipt, *, secon
 
 
 def discover(executable, root, control, run_process, receipt):
-    # Discovery needs no login and cannot inherit a user's feature defaults.
+    # Discovery needs no login and cannot inherit a user's feature defaults or ambient host secrets.
+    from .vendor_cli_sandbox import strict_cli_env
     home = root/'feature-probe'
     home.mkdir()
-    env = dict(os.environ, CODEX_HOME=str(home))
+    probe_tmp = home/'tmp'
+    probe_tmp.mkdir(exist_ok=True)
+    env = {**strict_cli_env('cli://codex', temp_dir=probe_tmp), 'CODEX_HOME': str(home)}
     def probe(args):
         return feature_states(_inspect(executable, ['features', 'list', *args], root, env, control, run_process,
                                        receipt))
@@ -108,11 +111,15 @@ def prompt_input(executable, root, body, catalog, features, guidance, control, r
             if not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source.read_bytes())
+    from .vendor_cli_sandbox import strict_cli_env
+    probe_tmp = home/'tmp'
+    probe_tmp.mkdir(exist_ok=True)
     args = prepare(home, body, catalog, features=features, guidance=guidance)
     config = [a for i, a in enumerate(args) if a == '-c' or i and args[i-1] == '-c']
     config += ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="read-only"']  # exec's, with `-s read-only`
     return _inspect(executable, ['debug', 'prompt-input', *config, READING_PROMPT], home,
-                    dict(os.environ, CODEX_HOME=str(home)), control, run_process, receipt,
+                    {**strict_cli_env('cli://codex', temp_dir=probe_tmp), 'CODEX_HOME': str(home)},
+                    control, run_process, receipt,
                     seconds=30, max_output=1024*1024).decode('utf-8')
 
 
