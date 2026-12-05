@@ -23,6 +23,7 @@ import sys
 
 # The host puts these in the policy itself, so the digest names everything bound. Absent ones are skipped.
 SYSTEM_ROOTS = ('/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32', '/etc')
+NETWORK_MODES = ('private-loopback', 'host-egress')
 
 # bwrap's words when the kernel or a security module (AppArmor on stock Ubuntu 24.04) refuses its namespaces.
 _USERNS_REFUSED = ('setting up uid map', 'No permissions to create', 'Creating new namespace failed',
@@ -64,8 +65,11 @@ class BwrapPolicy:
     read_only: tuple[str, ...]
     read_write: tuple[str, ...]
     denied: tuple[str, ...] = ()
+    network_mode: str = 'private-loopback'
 
     def __post_init__(self):
+        if self.network_mode not in NETWORK_MODES:
+            raise ValueError(f'network_mode must be one of {NETWORK_MODES}')
         for group in ('read_only', 'read_write', 'denied'):
             object.__setattr__(self, group, _paths(getattr(self, group), group))
         if not (self.read_only or self.read_write):
@@ -77,8 +81,10 @@ class BwrapPolicy:
 def policy_sha256(policy):
     if not isinstance(policy, BwrapPolicy):
         raise TypeError('policy must be a BwrapPolicy')
-    canonical = json.dumps(['linux-bwrap/1', policy.read_only, policy.read_write, policy.denied],
-                           separators=(',', ':'))
+    items = ['linux-bwrap/1', policy.read_only, policy.read_write, policy.denied]
+    if policy.network_mode != 'private-loopback':
+        items.append(policy.network_mode)
+    canonical = json.dumps(items, separators=(',', ':'))
     return hashlib.sha256(canonical.encode('ascii')).hexdigest()
 
 
@@ -120,11 +126,14 @@ def _masks(secrets, scopes):
     return masks
 
 
-def bwrap_arguments(binds, masks, *, cwd, env, seccomp_fd, empty_fd, prlimit, argv, task_limit):
+def bwrap_arguments(binds, masks, *, cwd, env, seccomp_fd, empty_fd, prlimit, argv, task_limit, unshare_net=True):
     """bwrap's arguments. `binds` are (path, source, writable), `masks` (path, folder) from _masks, and
     `empty_fd()` returns a new descriptor that reads as empty (bwrap closes each one it reads)."""
-    args = ['--unshare-user', '--disable-userns', '--unshare-pid', '--unshare-net', '--unshare-ipc',
-            '--die-with-parent', '--cap-drop', 'ALL', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
+    args = ['--unshare-user', '--disable-userns', '--unshare-pid']
+    if unshare_net:
+        args.append('--unshare-net')
+    args += ['--unshare-ipc', '--die-with-parent', '--cap-drop', 'ALL',
+             '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
     # bwrap itself starts with no environment, so no loader variable can make it run a check's library.
     # ponytail: these values show in bwrap's world-readable cmdline; pass them with --args FD if one is ever secret.
     args.append('--clearenv')
@@ -285,7 +294,8 @@ class LinuxBwrapProfile:
                 return fds[-1]
 
             args = bwrap_arguments(binds, masks, cwd=self._cwd, env=env, seccomp_fd=fds[0], empty_fd=empty_fd,
-                                   prlimit=self._prlimit, argv=argv, task_limit=self.task_limit)
+                                   prlimit=self._prlimit, argv=argv, task_limit=self.task_limit,
+                                   unshare_net=(self._policy.network_mode != 'host-egress'))
             process = subprocess.Popen([self._bwrap, *args], cwd=self._cwd, env={}, stdin=stdin,
                                        stdout=stdout, stderr=stderr, start_new_session=True, pass_fds=fds)
         finally:
@@ -295,6 +305,6 @@ class LinuxBwrapProfile:
         process.confinement_receipt = {
             'backend': 'linux-bwrap', 'policy_sha256': self._policy_sha256, 'pid': process.pid,
             'bwrap': self._bwrap, 'task_limit': self.task_limit, 'memory_limit': None,
-            'network': 'private-loopback', 'seccomp_sha256': hashlib.sha256(self._program).hexdigest(),
+            'network': self._policy.network_mode, 'seccomp_sha256': hashlib.sha256(self._program).hexdigest(),
             'masked': [path for path, _ in masks]}
         return process

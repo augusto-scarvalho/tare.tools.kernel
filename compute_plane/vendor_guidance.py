@@ -290,7 +290,9 @@ def _control(seconds):
 
 
 def _version(executable):
-    physical, raw, _ = run_pipe_process([executable, '--version'], cwd=Path.cwd(), timeout=10, max_output=8192)
+    from .vendor_cli_sandbox import strict_cli_env
+    physical, raw, _ = run_pipe_process([executable, '--version'], cwd=Path.cwd(), env=strict_cli_env(),
+                                        timeout=10, max_output=8192)
     found = re.findall(r'(?<![\w.])\d+\.\d+\.\d+(?![\w.+-])', raw.decode('utf-8', 'replace'))
     if physical.get('exit_code') != 0 or len(found) != 1:
         raise ValueError(f'{executable} did not report its version')
@@ -411,7 +413,9 @@ def _read_codex(executable, choices, seconds):
         features = discover(executable, root, control, run_pipe_process, receipt)
         home = root/'models'
         home.mkdir()
-        models = json.loads(_inspect(executable, ['debug', 'models'], home, dict(os.environ, CODEX_HOME=str(home)),
+        from .vendor_cli_sandbox import strict_cli_env
+        models = json.loads(_inspect(executable, ['debug', 'models'], home,
+                                     {**strict_cli_env('cli://codex'), 'CODEX_HOME': str(home)},
                                      control, run_pipe_process, receipt, seconds=30, max_output=8*1024*1024))
         model = next(m for m in models['models'] if str(m.get('slug', '')).startswith('gpt'))
         body = cli_request({'model': model['slug'], 'messages': [{'role': 'user', 'content': 'reading'}]},

@@ -16,6 +16,21 @@ import flatbuffers
 # GUI HANDLES (bit 0x1) is excluded from 0xFE.
 # This is not a claim of execution isolation; Win32k calls remain permitted.
 _UI_RESTRICTIONS = 0xFE
+NETWORK_MODES = ('deny', 'public-egress')
+# Subnets denied by PSEC WFP egress rules in 'public-egress' mode: loopback, RFC 1918 LAN,
+# RFC 6598 CGNAT/Tailscale, link-local/IMDS, unspecified, and IPv6 loopback/ULA/link-local.
+PRIVATE_EGRESS_SUBNETS = (
+    ('0.0.0.0', 8),
+    ('127.0.0.0', 8),
+    ('10.0.0.0', 8),
+    ('172.16.0.0', 12),
+    ('192.168.0.0', 16),
+    ('100.64.0.0', 10),
+    ('169.254.0.0', 16),
+    ('::1', 128),
+    ('fc00::', 7),
+    ('fe80::', 10),
+)
 
 
 def _paths(values, group: str) -> tuple[str, ...]:
@@ -64,10 +79,13 @@ class MxcPolicy:
     denied: tuple[str, ...] = ()
     registry_read: bool = False
     enumerate_only: tuple[str, ...] = ()
+    network_mode: str = 'deny'
 
     def __post_init__(self):
         if type(self.registry_read) is not bool:
             raise TypeError('registry_read must be a bool')
+        if self.network_mode not in NETWORK_MODES:
+            raise ValueError(f'network_mode must be one of {NETWORK_MODES}')
         for group in ('read_only', 'read_write', 'denied', 'enumerate_only'):
             object.__setattr__(self, group, _paths(getattr(self, group), group))
         if not (self.read_only or self.read_write):
@@ -83,24 +101,61 @@ def _string_vector(builder, paths):
 
 
 def build_psec_spec(policy: MxcPolicy) -> bytes:
-    """Encode the fixed deny-network profile using the upstream FlatBuffers builder."""
+    """Encode the PSEC profile ('deny' default or explicit 'public-egress' blocking private/loopback subnets)."""
     if not isinstance(policy, MxcPolicy):
         raise TypeError('policy must be an MxcPolicy')
-    builder = flatbuffers.Builder(256)
+    builder = flatbuffers.Builder(512 if policy.network_mode == 'public-egress' else 256)
     read_write = _string_vector(builder, policy.read_write)
     read_only = _string_vector(builder, policy.read_only)
     denied = _string_vector(builder, policy.denied)
     enumerate_only = _string_vector(builder, policy.enumerate_only) if policy.enumerate_only else None
-    capability = builder.CreateString('registryRead') if policy.registry_read else None
 
-    # EndpointPolicy: default_action=deny (0); allow and deny arrays absent.
-    builder.StartObject(3)
-    builder.PrependInt8Slot(0, 0, 0)
-    egress = builder.EndObject()
-    # NetworkPolicy: ONLY egress, with no proxy or AppContainer peer.
-    builder.StartObject(3)
-    builder.PrependUOffsetTRelativeSlot(1, egress, 0)
-    network = builder.EndObject()
+    cap_parts = []
+    if policy.registry_read:
+        cap_parts.append('registryRead')
+    if policy.network_mode == 'public-egress':
+        cap_parts.append('internetClient')
+    capability = builder.CreateString(','.join(cap_parts)) if cap_parts else None
+
+    if policy.network_mode == 'deny':
+        # EndpointPolicy: default_action=deny (0); allow and deny arrays absent.
+        builder.StartObject(3)
+        builder.PrependInt8Slot(0, 0, 0)
+        egress = builder.EndObject()
+        # NetworkPolicy: ONLY egress, with no proxy or AppContainer peer.
+        builder.StartObject(3)
+        builder.PrependUOffsetTRelativeSlot(1, egress, 0)
+        network = builder.EndObject()
+    else:
+        # EndpointPolicy: default_action=allow (1) for public APIs, explicitly denying private/loopback/Tailscale CIDRs.
+        dest_rules = []
+        for addr, prefix_len in PRIVATE_EGRESS_SUBNETS:
+            addr_off = builder.CreateString(addr)
+            builder.StartObject(2)
+            builder.PrependUint8Slot(1, prefix_len, 0)
+            builder.PrependUOffsetTRelativeSlot(0, addr_off, 0)
+            subnet = builder.EndObject()
+            builder.StartObject(2)
+            builder.PrependUOffsetTRelativeSlot(0, subnet, 0)
+            dest_rules.append(builder.EndObject())
+        builder.StartVector(4, len(dest_rules), 4)
+        for dr in reversed(dest_rules):
+            builder.PrependUOffsetTRelative(dr)
+        dest_vec = builder.EndVector()
+        builder.StartObject(2)
+        builder.PrependUOffsetTRelativeSlot(0, dest_vec, 0)
+        deny_rule = builder.EndObject()
+        builder.StartVector(4, 1, 4)
+        builder.PrependUOffsetTRelative(deny_rule)
+        deny_vec = builder.EndVector()
+        builder.StartObject(3)
+        builder.PrependUOffsetTRelativeSlot(2, deny_vec, 0)
+        builder.PrependInt8Slot(0, 1, 0)
+        egress = builder.EndObject()
+        # NetworkPolicy: ONLY egress (AppContainer denies inbound without internetClientServer; PSEC 1.0 rejects ingress).
+        builder.StartObject(3)
+        builder.PrependUOffsetTRelativeSlot(1, egress, 0)
+        network = builder.EndObject()
 
     builder.StartObject(9 if enumerate_only is not None else 8)
     if enumerate_only is not None:
@@ -222,7 +277,7 @@ class WindowsMxcProfile:
     # Python. Count the complete tree while preserving per-process/job memory.
     job_limits = (16, 256 * 1024**2, 512 * 1024**2)
 
-    def __init__(self, policy, *, cwd, environment):
+    def __init__(self, policy, *, cwd, environment, job_limits=None):
         import os
         from pathlib import Path
         from .mediated_tools import validate_command_confinement
@@ -230,6 +285,13 @@ class WindowsMxcProfile:
             raise OSError('windows_mxc_windows_only')
         if not isinstance(policy, MxcPolicy):
             raise TypeError('mxc_policy_required')
+        if job_limits is not None:
+            if (not isinstance(job_limits, tuple) or len(job_limits) != 3
+                    or any(type(v) is not int or v <= 0 for v in job_limits)
+                    or job_limits[0] > 32 or job_limits[1] > 2 * 1024**3
+                    or not job_limits[1] <= job_limits[2] <= 4 * 1024**3):
+                raise ValueError('invalid_mxc_job_limits')
+            self.job_limits = job_limits
         self._policy = policy
         self._policy_sha256 = policy_sha256(policy)
         self._environment, _ = validate_command_confinement(self, environment, 1)
@@ -389,6 +451,7 @@ class WindowsMxcProfile:
             child=Child(k,c,info.hProcess,info.dwProcessId)
             child.confinement_receipt={'backend':'windows-mxc','policy_sha256':self._policy_sha256,
                 'support_flags':context.support_flags,'pid':child.pid,
+                'network':self._policy.network_mode,
                 'api':'CreateProcessSecurityEnvironment+CreateProcessW'}
             info.hProcess=None; transferred=True
             return child

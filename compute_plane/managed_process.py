@@ -548,7 +548,8 @@ def run_process(argv, *, cwd, dest, timeout, env=None, stdin=b'', cancelled=lamb
 
 
 def run_pipe_process(argv, *, cwd, timeout, stdin=b'', cancelled=lambda: False,
-                     max_output=2097152, env=None, on_stdout=None, completed=None, idle_timeout=None, on_progress=None):
+                     max_output=2097152, env=None, on_stdout=None, completed=None, idle_timeout=None, on_progress=None,
+                     process_factory=None):
     """Finite trusted worker exchange, without persisting input or credentials.
 
     An owned finite writer keeps unread stdin off the supervising thread, including
@@ -558,11 +559,13 @@ def run_pipe_process(argv, *, cwd, timeout, stdin=b'', cancelled=lambda: False,
     With on_stdout, a trusted completed callback may prove a terminal protocol
     before process exit. Its output is still drained and cleanup verified.
     `idle_timeout` and `on_progress` supervise activity as in run_process (pipe bytes, stderr included).
+    When `process_factory` is supplied (e.g., WindowsMxcProfile or LinuxBwrapProfile), the child
+    is spawned through that sandbox factory over real OS pipes and its confinement receipt is recorded.
     """
     if timeout <= 0 or type(max_output) is not int or max_output < 1:
         raise ValueError('positive execution bounds required')
     activity = _Activity(idle_timeout, on_progress) if idle_timeout is not None or on_progress is not None else None
-    streamed = on_stdout is not None or activity is not None  # Reader threads count bytes as they arrive.
+    streamed = process_factory is not None or on_stdout is not None or activity is not None
     started = time.monotonic()
     result = dict(exit_code=None, timeout=False, cancelled=False, output_limit=False,
                   cleanup_verified=False, containment='windows-job' if os.name == 'nt' else 'posix-process-group',
@@ -573,12 +576,67 @@ def run_pipe_process(argv, *, cwd, timeout, stdin=b'', cancelled=lambda: False,
     job = proc = writer = None
     readers, buffers, overflow = [], [bytearray(), bytearray()], Event()
     out = err = b''
+    parent_streams = []
     try:
         if os.name == 'nt':
-            job = WindowsJob()
-        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            **({'creationflags': 0x4} if job else {'start_new_session': True}))
+            resource_limits = getattr(process_factory, 'job_limits', None) if process_factory is not None else None
+            job = WindowsJob(resource_limits=resource_limits) if resource_limits is not None else WindowsJob()
+            if resource_limits is not None:
+                result['resource_limits'] = dict(active_processes=resource_limits[0],
+                                                 process_memory_bytes=resource_limits[1],
+                                                 job_memory_bytes=resource_limits[2])
+        if process_factory is not None:
+            raw_fds = []
+            child_in = child_out = child_err = None
+            parent_in = parent_out = parent_err = None
+            try:
+                in_r, in_w = os.pipe(); raw_fds.extend((in_r, in_w))
+                out_r, out_w = os.pipe(); raw_fds.extend((out_r, out_w))
+                err_r, err_w = os.pipe(); raw_fds.extend((err_r, err_w))
+                child_in = os.fdopen(in_r, 'rb'); raw_fds.remove(in_r)
+                parent_in = os.fdopen(in_w, 'wb'); raw_fds.remove(in_w)
+                parent_out = os.fdopen(out_r, 'rb'); raw_fds.remove(out_r)
+                child_out = os.fdopen(out_w, 'wb'); raw_fds.remove(out_w)
+                parent_err = os.fdopen(err_r, 'rb'); raw_fds.remove(err_r)
+                child_err = os.fdopen(err_w, 'wb'); raw_fds.remove(err_w)
+                parent_streams = [parent_in, parent_out, parent_err]
+                proc = process_factory(
+                    argv, cwd=str(cwd), env=env, stdin=child_in, stdout=child_out, stderr=child_err,
+                    **({'creationflags': 0x4} if job else {'start_new_session': True}),
+                )
+            except BaseException:
+                for stream in (parent_in, parent_out, parent_err):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                parent_streams = []
+                raise
+            finally:
+                for fd in raw_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                for stream in (child_in, child_out, child_err):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            source = parent_in
+            stdout_stream, stderr_stream = parent_out, parent_err
+            receipt = getattr(proc, 'confinement_receipt', None)
+            if isinstance(receipt, dict):
+                result['confinement'] = receipt
+        else:
+            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                **({'creationflags': 0x4} if job else {'start_new_session': True}))
+            source = proc.stdin
+            proc.stdin = None  # communicate owns output; the finite writer owns input.
+            stdout_stream, stderr_stream = proc.stdout, proc.stderr
         result.update(started=True, pid=proc.pid)
         if activity:
             def pipe_tail(limit):
@@ -586,8 +644,6 @@ def run_pipe_process(argv, *, cwd, timeout, stdin=b'', cancelled=lambda: False,
             activity.start(result, lambda: _tree_cpu_ms(job, proc.pid), read_tail=pipe_tail)
         if job:
             job.assign_and_resume(proc)
-        source = proc.stdin
-        proc.stdin = None  # communicate owns output; the finite writer owns input.
         def write_source():
             try:
                 source.write(stdin)
@@ -620,8 +676,8 @@ def run_pipe_process(argv, *, cwd, timeout, stdin=b'', cancelled=lambda: False,
                                 observer = None
                 finally:
                     stream.close()
-            for index, stream in enumerate((proc.stdout, proc.stderr)):
-                reader = Thread(target=read_output, args=(stream,index), daemon=True, name='tare-http-output')
+            for index, stream in enumerate((stdout_stream, stderr_stream)):
+                reader = Thread(target=read_output, args=(stream, index), daemon=True, name='tare-http-output')
                 readers.append(reader); reader.start()
         while True:
             if cancelled():
@@ -687,11 +743,24 @@ def run_pipe_process(argv, *, cwd, timeout, stdin=b'', cancelled=lambda: False,
                         break
                     time.sleep(.02)
         finally:
-            if proc and proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-            if job:
-                job.close()
+            try:
+                if proc and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            finally:
+                try:
+                    if job:
+                        job.close()
+                finally:
+                    close_process = getattr(proc, 'close_process', None) if proc else None
+                    if callable(close_process):
+                        close_process()
+                    for stream in parent_streams:
+                        try:
+                            if not stream.closed:
+                                stream.close()
+                        except OSError:
+                            pass
     result['output_limit'] |= len(out) + len(err) > max_output
     result['wall_ms'] = (time.monotonic() - started) * 1000
     return result, out[:max_output + 1], err[:max_output + 1]
