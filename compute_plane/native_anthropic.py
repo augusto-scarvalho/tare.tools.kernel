@@ -97,8 +97,9 @@ def to_chat(response):
             calls.append({'id': block['id'], 'type': 'function', 'function': {
                 'name': block['name'], 'arguments': encode(block['input'])}})
         elif kind == 'thinking':
-            if (not isinstance(block.get('thinking'), str) or not isinstance(block.get('signature'), str)
-                    or not block['signature']):
+            # Anthropic always signs thinking blocks; OpenCode-hosted Qwen returns an empty string signature.
+            # Require both string fields to exist while preserving the exact block verbatim for replay.
+            if not isinstance(block.get('thinking'), str) or not isinstance(block.get('signature'), str):
                 raise ValueError('anthropic_signed_thinking_required')
         elif kind == 'redacted_thinking':
             if not isinstance(block.get('data'), str) or not block['data']:

@@ -654,3 +654,156 @@ def test_prepare_agy_writes_agent_md_with_lf_newlines_and_cli_env_clears_switche
     env = native_cli.cli_env()
     assert 'CLAUDE_CODE_TOTAL_TOKENS_REMINDER' not in env
     assert 'GOOGLE_GEMINI_BASE_URL' not in env
+
+
+def test_strict_claude_guidance_preflight_and_post_call_fail_closed(tmp_path, monkeypatch):
+    from tests.test_native_cli import native_claude_rows
+    choices = {'context:userEmail': None, 'attachment:date': None}
+    mode = {'preflight_ok': False, 'write_proof': False, 'fail_hook': False}
+
+    def fake_preflight(executable, mod_choices, *, seconds=60, run_process=None, cli_version=None):
+        assert callable(run_process) and cli_version == CLAUDE_MEASURED
+        return {
+            'verified': mode['preflight_ok'],
+            'cli_version': CLAUDE_MEASURED,
+            'reason': 'ok' if mode['preflight_ok'] else 'removed_blocks_present',
+            'unremoved': [] if mode['preflight_ok'] else ['context:userEmail'],
+            'unapplied': [] if mode['preflight_ok'] else ['context:userEmail'],
+            'proof': {'invocations': 2 if mode['preflight_ok'] else 0, 'ok': mode['preflight_ok'],
+                      'applied': ['context:userEmail', 'attachment:date'] if mode['preflight_ok'] else [],
+                      'failed': [], 'context_hook_ran': mode['preflight_ok'],
+                      'attachment_hook_ran': mode['preflight_ok']},
+        }
+
+    def process(argv, **options):
+        if argv[-1] == '--version':
+            return PHYSICAL, b'2.1.322 (Claude Code)', b''
+        if '--help' in argv:
+            return PHYSICAL, ' '.join(WITH_MOD).encode(), b''
+        rows, hooks = native_claude_rows(['read'])
+        rows[0]['plugins'] = [{'name': 'tare-guidance', 'source': 'tare-guidance@inline'}]
+        (options['cwd']/'boundary.jsonl').write_text(''.join(json.dumps(h) + '\n' for h in hooks), encoding='utf-8')
+        if mode['write_proof']:
+            pdir = options['cwd']/'guidance-proof'
+            pdir.mkdir(exist_ok=True)
+            (pdir/'1.json').write_text(json.dumps({
+                'kind': 'context', 'ok': not mode['fail_hook'], 'dropped': ['userEmail'],
+            }), encoding='utf-8')
+            (pdir/'2.json').write_text(json.dumps({
+                'kind': 'attachment', 'ok': True, 'type': 'date', 'action': 'removed',
+            }), encoding='utf-8')
+        return PHYSICAL, '\n'.join(json.dumps(r) for r in rows).encode(), b''
+
+    monkeypatch.setattr(vendor_guidance, 'verify_claude_mod_preflight', fake_preflight)
+    monkeypatch.setattr(native_cli, 'run_pipe_process', process)
+
+    # 1. Preflight fails -> refused BEFORE dispatch (CLI_GUIDANCE_UNPROVED, not_started=True).
+    cli_fail = native_cli.VendorCliClient(
+        'cli://claude', executable=str(tmp_path/'claude.exe'), version=CLAUDE_MEASURED,
+        qualification=AnyQualified(), vendor_guidance=choices, strict_vendor_guidance=True,
+    )
+    with pytest.raises(ModelFailure) as caught:
+        cli_fail.post_observed('', native_cli.cli_request(json.loads(json.dumps(CHAT)), native=True), execution())
+    assert caught.value.code == 'CLI_GUIDANCE_UNPROVED' and caught.value.not_started
+
+    # 2. Preflight passes, but real call emits NO guidance-proof -> fails closed (CLI_GUIDANCE_UNVERIFIED).
+    mode['preflight_ok'] = True
+    cli_noproof = native_cli.VendorCliClient(
+        'cli://claude', executable=str(tmp_path/'claude.exe'), version=CLAUDE_MEASURED,
+        qualification=AnyQualified(), vendor_guidance=choices, strict_vendor_guidance=True,
+    )
+    with pytest.raises(ModelFailure) as caught2:
+        cli_noproof.post_observed('', native_cli.cli_request(json.loads(json.dumps(CHAT)), native=True), execution())
+    assert caught2.value.code == 'CLI_GUIDANCE_UNVERIFIED'
+
+    # 3. Preflight passes, hook writes error proof -> fails closed (CLI_GUIDANCE_UNVERIFIED).
+    mode['write_proof'], mode['fail_hook'] = True, True
+    with pytest.raises(ModelFailure) as caught3:
+        cli_noproof.post_observed('', native_cli.cli_request(json.loads(json.dumps(CHAT)), native=True), execution())
+    assert caught3.value.code == 'CLI_GUIDANCE_UNVERIFIED'
+    assert caught3.value.transport_observation['vendor_guidance']['mod_hook_proof']['ok'] is False
+
+    # 4. Preflight + mod_listed_at_init + healthy guidance-proof -> succeeds and records proof!
+    mode['fail_hook'] = False
+    _, receipt = cli_noproof.post_observed(
+        '', native_cli.cli_request(json.loads(json.dumps(CHAT)), native=True), execution()
+    )
+    assert receipt['vendor_guidance']['mod_hook_proof']['ok'] is True
+    assert receipt['vendor_guidance']['mod_hook_proof']['applied'] == ['attachment:date', 'context:userEmail']
+
+
+def test_codex_transport_http_vs_websocket_provenance_and_strict_gate(tmp_path, monkeypatch):
+    from compute_plane.native_cli_codex import codex_transport_summary
+    http_states = {**{n: ('stable', n in ENABLED_FEATURES) for n in REQUIRED_FEATURES},
+                   'responses_websockets': ('removed', False),
+                   'responses_websockets_v2': ('removed', False)}
+    assert codex_transport_summary(http_states, http_states)['mode'] == 'http_only'
+
+    ws_states = {**http_states, 'responses_websockets_v2': ('removed', True)}
+    ws_summary = codex_transport_summary(ws_states, ws_states)
+    assert ws_summary['mode'] == 'websocket_enabled' and ws_summary['http_enforced'] is False
+    assert ws_summary['enabled_websocket_flags'] == ['responses_websockets_v2']
+
+    # Strict mode refuses Codex when a WebSocket transport flag stays effectively enabled (even as `removed true`).
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path))
+    def process(argv, **options):
+        if argv[-1] == '--version':
+            return PHYSICAL, b'0.166.0', b''
+        if '--help' in argv:
+            return PHYSICAL, ' '.join(native_cli.CLI_SWITCHES['cli://codex']).encode(), b''
+        if argv[1:3] == ['features', 'list']:
+            lines = [f'{n}  stable  {str("-c" in argv and n in ENABLED_FEATURES).lower()}'
+                     for n in sorted(REQUIRED_FEATURES)]
+            lines.append('responses_websockets_v2  removed  true')
+            return PHYSICAL, '\n'.join(lines).encode(), b''
+        raise AssertionError(f'unexpected dispatch: {argv}')
+
+    monkeypatch.setattr(native_cli, 'run_pipe_process', process)
+    cli = native_cli.VendorCliClient(
+        'cli://codex', executable=str(tmp_path/'codex.exe'), version='0.166.0',
+        model_catalog={'slug': 'fixture'}, qualification=AnyQualified(), strict_vendor_guidance=True,
+    )
+    with pytest.raises(ModelFailure) as caught:
+        cli.post_observed('', native_cli.cli_request(json.loads(json.dumps(CHAT)), structured=True, native_arguments=True),
+                          execution())
+    assert caught.value.code == 'CLI_TRANSPORT_UNVERIFIED' and caught.value.not_started
+    assert caught.value.transport_observation['codex_transport']['mode'] == 'websocket_enabled'
+
+
+def test_cli_delta_resume_invalidates_on_guidance_or_version_change(tmp_path):
+    cli = native_cli.VendorCliClient(
+        'cli://codex', executable=str(tmp_path/'codex.exe'), version='0.166.0',
+        model_catalog={'slug': 'fixture'}, qualification=AnyQualified(),
+        vendor_guidance={'environment_context': None},
+    )
+    body = native_cli.cli_request(json.loads(json.dumps(CHAT)), structured=True, native_arguments=True)
+    env_obj = json.loads(body['prompt'])
+    rec_hashes = [native_cli._sha_text(native_cli.encode(r)) for r in env_obj['conversation_records']]
+    cli._codex_resume = {
+        'thread_id': 'th_12345678',
+        'model': body['model'],
+        'effort': body['effort'],
+        'cli_version': '0.166.0',
+        'guidance_sha': sha({'different': None}),  # stale guidance!
+        'system': body['system'],
+        'system_sha': native_cli._sha_text(body['system']),
+        'response_schema': body['response_schema'],
+        'schema_sha': native_cli._sha_text(native_cli.encode(body['response_schema'])),
+        'catalog_sha': native_cli._sha_text(native_cli.encode(env_obj['action_catalog'])),
+        'record_hashes': rec_hashes[:-1],
+    }
+    assert cli._codex_resume_plan(body) is None
+    cli._codex_resume['guidance_sha'] = cli._guidance_sha()
+    assert cli._codex_resume_plan(body) is not None
+    # Mutating vendor_guidance invalidates resume lineage immediately (never cached stale hash).
+    cli.vendor_guidance['skills_instructions'] = None
+    assert cli._codex_resume_plan(body) is None
+
+    # read_claude_mod_proof requires attachment hook execution whenever attachment choices are requested.
+    pdir = tmp_path / 'proof_only_ctx' / 'guidance-proof'
+    pdir.mkdir(parents=True)
+    (pdir / '1.json').write_text(json.dumps({'kind': 'context', 'ok': True, 'dropped': ['userEmail']}), encoding='utf-8')
+    res_missing_att = vendor_guidance.read_claude_mod_proof(
+        tmp_path / 'proof_only_ctx', {'context:userEmail': None, 'attachment:date': None}
+    )
+    assert res_missing_att['ok'] is False and res_missing_att['attachment_hook_ran'] is False

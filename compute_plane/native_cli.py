@@ -20,7 +20,7 @@ import weakref
 
 from tare_tools_agent_runtime import ConversationRejected, ModelFailure
 from .managed_process import run_pipe_process
-from .native_models import encode, INVALID_CLI_REPLY, MAX_REQUEST_BYTES, object_json, NativeTransportInterrupted
+from .native_models import encode, INVALID_CLI_REPLY, MAX_REQUEST_BYTES, object_json, NativeTransportInterrupted, sha
 from .native_counting import input_tokens
 from .vendor_cli_sandbox import (
     build_vendor_cli_factory,
@@ -894,17 +894,22 @@ def claude_invocation(executable, root, body, env, guidance, *, tag=False, recor
 class VendorCliClient:
     def __init__(self, endpoint, *, executable, version, timeout_seconds=120,
                  request_byte_limit=1024*1024, model_catalog=None, qualification=None, vendor_guidance=None,
-                 silence_seconds=None, sandbox_mode=None, **unused_transport):
+                 strict_vendor_guidance=False, silence_seconds=None, sandbox_mode=None, **unused_transport):
         if (endpoint not in CLI_MINIMUM or not Path(executable).is_absolute()
                 or Path(executable).suffix.lower() in {'.cmd', '.bat'} or not version):
             raise ValueError('explicit vendor executable and reference version required')
+        if type(strict_vendor_guidance) is not bool:
+            raise ValueError('strict_vendor_guidance must be boolean')
         version_tuple(version)
         self.sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         from .vendor_guidance import validate
         # The owner's choices about the blocks this CLI adds on its own (vendor_guidance.py). None or {} sends
         # exactly what tare sent before they existed; AGY offers nothing to choose, so any choice is refused here.
         self.vendor_guidance = validate(endpoint, vendor_guidance)
+        self.strict_vendor_guidance = strict_vendor_guidance
         self._codex_guidance = {}  # version -> item ids `codex debug prompt-input` did not prove removed
+        self._codex_transport = {}  # version -> HTTP vs WebSocket transport provenance from discover()
+        self._claude_mod_verified = {}  # (version, guidance_sha) -> loopback preflight proof dict
         if (endpoint == 'cli://codex') != isinstance(model_catalog, dict):
             raise ValueError('Codex requires an explicit model catalog record')
         self.model_catalog = model_catalog
@@ -936,6 +941,9 @@ class VendorCliClient:
         self._agy_resume_supported = {}
         self._agy_tempdir = None
         self._agy_tempdir_finalizer = None
+
+    def _guidance_sha(self):
+        return sha(self.vendor_guidance)
 
     def _reset_codex_resume(self, env=None):
         cursor, self._codex_resume = self._codex_resume, None
@@ -1064,7 +1072,8 @@ class VendorCliClient:
         cursor = self._codex_resume
         if cursor is None or self.endpoint != 'cli://codex' or self._probing:
             return None
-        if body.get('model') != cursor['model'] or body.get('effort') != cursor['effort']:
+        if (body.get('model') != cursor['model'] or body.get('effort') != cursor['effort']
+                or cursor.get('guidance_sha') != self._guidance_sha()):
             return None
         try:
             envelope = object_json(body['prompt'], max_bytes=MAX_REQUEST_BYTES)
@@ -1146,7 +1155,8 @@ class VendorCliClient:
         cursor = self._agy_resume
         if (cursor is None or self.endpoint != 'cli://agy' or 'response_schema' not in body or self._probing):
             return None
-        if body.get('model') != cursor['model'] or body.get('effort') != cursor['effort']:
+        if (body.get('model') != cursor['model'] or body.get('effort') != cursor['effort']
+                or cursor.get('guidance_sha') != self._guidance_sha()):
             return None
         try:
             envelope = object_json(body['prompt'], max_bytes=MAX_REQUEST_BYTES)
@@ -1416,15 +1426,26 @@ class VendorCliClient:
                             self.executable, root, control,
                             lambda a, **kw: self._run_cli_process(a, receipt=receipt, **kw), receipt,
                         )
+                        self._codex_transport[actual] = dict(receipt.get('codex_transport') or {})
+                    elif actual in self._codex_transport:
+                        receipt['codex_transport'] = dict(self._codex_transport[actual])
                     receipt['cli_feature_count'] = len(self._codex_features[actual])
+                    if (self.strict_vendor_guidance
+                            and (receipt.get('codex_transport') or {}).get('mode') != 'http_only'):
+                        raise ModelFailure('CLI_TRANSPORT_UNVERIFIED', not_started=True)
                 env = cli_env(self.endpoint)
                 agy_allow_finish = False
                 codex_stateful = False
                 started_codex_tid = None
                 if self.endpoint == 'cli://agy':
-                    agy_can_resume = bool(self._agy_resume_supported.get(actual, False))
+                    agy_version_stale = resumed is not None and resumed['cursor'].get('cli_version') != actual
+                    agy_can_resume = bool(self._agy_resume_supported.get(actual, False)) and not agy_version_stale
                     if resumed is not None and not agy_can_resume:
+                        if agy_version_stale:
+                            receipt['resume_invalidated_reason'] = 'cli_version_changed'
                         self._reset_agy_resume()
+                        if use_stable_agy:
+                            root = self._agy_stable_root().resolve(strict=True)
                         resumed = None
                         full_bytes = len(encode(body).encode('utf-8'))
                         receipt['request_bytes'] = full_bytes
@@ -1444,6 +1465,21 @@ class VendorCliClient:
                         allow_finish=agy_allow_finish,
                     )
                 elif self.endpoint == 'cli://claude':
+                    if self.strict_vendor_guidance and claude_needs_mod:
+                        from .vendor_guidance import verify_claude_mod_preflight
+                        pf_key = (actual, self._guidance_sha())
+                        if pf_key not in self._claude_mod_verified:
+                            mod_only = {k: v for k, v in self.vendor_guidance.items() if k not in claude_env_switches}
+                            pf_receipt = {}
+                            self._claude_mod_verified[pf_key] = verify_claude_mod_preflight(
+                                self.executable, mod_only, seconds=min(60, timeout),
+                                run_process=lambda a, **kw: self._run_cli_process(a, receipt=pf_receipt, **kw),
+                                cli_version=actual,
+                            )
+                        preflight = self._claude_mod_verified[pf_key]
+                        receipt['vendor_guidance']['strict_preflight'] = preflight
+                        if not preflight.get('verified'):
+                            raise ModelFailure('CLI_GUIDANCE_UNPROVED', not_started=True)
                     argv, source, turned_on = claude_invocation(self.executable, root, body, env,
                                                                 self.vendor_guidance)
                     if guided:
@@ -1466,8 +1502,12 @@ class VendorCliClient:
                         if self._codex_guidance[actual]:
                             receipt['vendor_guidance']['unproved'] = self._codex_guidance[actual]
                             raise ModelFailure('CLI_GUIDANCE_UNSUPPORTED', not_started=True)
-                    codex_can_resume = bool(self._codex_resume_supported.get(actual, False) and not self._probing)
+                    codex_version_stale = codex_resumed is not None and codex_resumed['cursor'].get('cli_version') != actual
+                    codex_can_resume = bool(self._codex_resume_supported.get(actual, False) and not self._probing
+                                            and not codex_version_stale)
                     if codex_resumed is not None and not codex_can_resume:
+                        if codex_version_stale:
+                            receipt['resume_invalidated_reason'] = 'cli_version_changed'
                         self._reset_codex_resume(env)
                         codex_resumed = None
                         full_bytes = len(encode(body).encode('utf-8'))
@@ -1539,11 +1579,18 @@ class VendorCliClient:
                     response = decode_agy(rows, hooks, body['model'], structured='response_schema' in body,
                                           allow_finish=agy_allow_finish)
                 elif self.endpoint == 'cli://claude':
-                    if claude_needs_mod:  # 2.1.322's init row lists loaded plugins by name; it says nothing of their hooks
+                    if claude_needs_mod:  # 2.1.322's init row lists loaded plugins by name; guidance-proof attests hooks ran
+                        from .vendor_guidance import read_claude_mod_proof
                         initial = [r for r in rows if r.get('type') == 'system' and r.get('subtype') == 'init']
-                        receipt['vendor_guidance']['mod_listed_at_init'] = (any(
+                        listed = (any(
                             isinstance(p, dict) and p.get('name') == 'tare-guidance'
                             for p in initial[0].get('plugins') or []) if len(initial) == 1 else None)
+                        receipt['vendor_guidance']['mod_listed_at_init'] = listed
+                        mod_only = {k: v for k, v in self.vendor_guidance.items() if k not in claude_env_switches}
+                        proof = read_claude_mod_proof(root, mod_only)
+                        receipt['vendor_guidance']['mod_hook_proof'] = proof
+                        if self.strict_vendor_guidance and (listed is not True or proof.get('ok') is not True):
+                            raise ModelFailure('CLI_GUIDANCE_UNVERIFIED')
                     assistants = [r.get('message', {}) for r in rows if r.get('type') == 'assistant']
                     receipt['assistant_events'] = len(assistants)
                     receipt['assistant_message_ids'] = len({m['id'] for m in assistants
@@ -1710,6 +1757,8 @@ class VendorCliClient:
                                 'conv_id': conv_id,
                                 'model': body['model'],
                                 'effort': body['effort'],
+                                'cli_version': actual,
+                                'guidance_sha': self._guidance_sha(),
                                 'system': body['system'],
                                 'system_sha': _sha_text(body['system']),
                                 'response_schema': body['response_schema'],
@@ -1745,6 +1794,8 @@ class VendorCliClient:
                                 'thread_id': tid,
                                 'model': body['model'],
                                 'effort': body['effort'],
+                                'cli_version': actual,
+                                'guidance_sha': self._guidance_sha(),
                                 'system': body['system'],
                                 'system_sha': _sha_text(body['system']),
                                 'response_schema': body['response_schema'],
