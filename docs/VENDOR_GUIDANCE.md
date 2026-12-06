@@ -200,6 +200,11 @@ The receipt's `vendor_guidance` holds:
 - `hooks_turned_on`: whether tare turned hooks on for this call;
 - `mod_listed_at_init`: whether the stream's init row listed `tare-guidance` among its `plugins` (name, path,
   source, version). The init row says nothing about the plugin's hooks.
+- `mod_hook_proof`: structured zero-prose hook proof parsed from `guidance-proof/*.json` written by the mod
+  (`invocations`, `ok`, `applied`, `failed`, `context_hook_ran`). Under `VendorCliClient(..., strict_vendor_guidance=True)`,
+  tare first runs a zero-token loopback preflight (`verify_claude_mod_preflight`, refusing with `CLI_GUIDANCE_UNPROVED`
+  before anything leaves the machine if removed blocks survive or hooks fail) and refuses any real call whose
+  `mod_listed_at_init` or `mod_hook_proof.ok` is not `True` (`CLI_GUIDANCE_UNVERIFIED`).
 
 **Codex.** Codex can leave a block out but not rewrite it. `prepare` adds the `-c` switch of each chosen block:
 
@@ -211,6 +216,11 @@ The receipt's `vendor_guidance` holds:
 An older Codex may ignore a key it does not know. So once per Codex version, before the first call with choices,
 tare runs `codex debug prompt-input` without and with the switches. Each chosen block's tag must show without its
 switch and not with it; otherwise the call is refused (`CLI_GUIDANCE_UNSUPPORTED`, `unproved`).
+Feature discovery also records `receipt['codex_transport']` (`http_only` vs `websocket_enabled` from all
+`responses_*websocket*` flags including permanently enabled `removed true` states); under `strict_vendor_guidance=True`,
+an enabled WebSocket Responses transport is refused before dispatch (`CLI_TRANSPORT_UNVERIFIED`). Ephemeral Codex and
+AGY delta-resume cursors bind to both `cli_version` and `guidance_sha` so a version or guidance change resets to a
+fresh conversation cleanly.
 
 **AGY.** Any choice is refused.
 
@@ -228,8 +238,9 @@ When a release changes how hooks or switches work, update `CLAUDE_GUIDANCE_MINIM
 
 ## Limits
 
-- Claude mods fail open: a hook that fails passes the vendor's text through, so a removal on Claude is not proved
-  per request. `mod_listed_at_init` shows only that the plugin loaded.
+- In default mode (`strict_vendor_guidance=False`), Claude mods still record `mod_hook_proof` passively without
+  blocking replies if a hook fails open; pass `strict_vendor_guidance=True` to enforce zero-token loopback preflight
+  (`CLI_GUIDANCE_UNPROVED`) and fail-closed post-call proof verification (`CLI_GUIDANCE_UNVERIFIED`).
 - System blocks, the text around the blocks and tool descriptions can only be read.
 - While a Claude choice is saved, calls tare normally runs with hooks off also run the hooks of Claude Code's
   built-in plugins. What those hooks do was checked only by comparing the recorded requests.

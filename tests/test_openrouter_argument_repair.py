@@ -19,8 +19,10 @@ def test_only_observed_argument_refusal_enables_openrouter_serial_repair(endpoin
     raw['choices'][0]['message']['tool_calls'][0]['function']['arguments']='{}'
     client=Client([raw,response('openai-chat','tare_deliver')])
     client.endpoint=endpoint
-    adapter=NativeModelAdapter(replace(profile('openai-chat'),endpoint=endpoint),client,
-        system='system',tool_specs_json=SPECS)
+    adapter=NativeModelAdapter(
+        replace(profile('openai-chat'), endpoint=endpoint,
+                session_parameter='session_id' if endpoint == 'https://openrouter.ai/api/v1' else None),
+        client, system='system', tool_specs_json=SPECS)
     identity=adapter.profile_digest
     class Tools:
         def execute(self,request,_):

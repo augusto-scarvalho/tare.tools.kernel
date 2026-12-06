@@ -214,7 +214,7 @@ def test_multiturn_replays_original_blocks_signatures_and_results(protocol):
         assert wire['messages'][4]['tool_call_id'] == 'provider-id'
 
 
-@pytest.mark.parametrize('mutation', ['wrong_model', 'hosted', 'malformed', 'missing_stop', 'duplicate', 'unsigned'])
+@pytest.mark.parametrize('mutation', ['wrong_model', 'hosted', 'malformed', 'missing_stop', 'duplicate', 'unsigned', 'non_string_sig'])
 def test_anthropic_invalid_response_rejects_whole_batch(mutation):
     value = anthropic()
     if mutation == 'wrong_model': value['model'] = 'other'
@@ -223,11 +223,30 @@ def test_anthropic_invalid_response_rejects_whole_batch(mutation):
     if mutation == 'missing_stop': value.pop('stop_reason')
     if mutation == 'duplicate': value['content'].append(copy.deepcopy(value['content'][-1]))
     if mutation == 'unsigned': value['content'][0].pop('signature')
+    if mutation == 'non_string_sig': value['content'][0]['signature'] = None
     rows = []
     adapter = model('anthropic-messages', Client([value]), observe=rows.append)
     with pytest.raises(ModelFailure, match='INVALID_PROVIDER_RESPONSE'):
         adapter.generate(request(), execution())
     assert rows[-1]['status'] == 'invalid_response' and rows[-1]['usage'] == value['usage']
+
+
+def test_anthropic_empty_thinking_signature_accepted_and_replayed_verbatim():
+    # OpenCode-hosted Qwen emits thinking blocks with an empty string signature on Anthropic Messages.
+    first = anthropic('read')
+    first['content'][0] = {'type': 'thinking', 'thinking': 'qwen reasoning', 'signature': ''}
+    second = anthropic('tare_deliver')
+    second['content'][0] = {'type': 'thinking', 'thinking': 'qwen step 2', 'signature': ''}
+    client = Client([first, second])
+    adapter = model('anthropic-messages', client)
+    class Tools:
+        def execute(self, req, control):
+            return EffectResult(req.effect_id, 'succeeded', '{"observed":"ok"}', True)
+    session = NativeSession(session_id='qwen-s', instruction='Inspect', capabilities=('read', 'edit', 'verify'),
+                            model=adapter, tools=Tools(), journal=ConversationLog())
+    assert session.run(execution()).status == 'proposed'
+    replayed = client.calls[1][1]['messages'][1]['content'][0]
+    assert replayed == {'type': 'thinking', 'thinking': 'qwen reasoning', 'signature': ''}
 
 
 def test_anthropic_truncated_batch_has_no_effects():

@@ -320,8 +320,9 @@ def sha(value: dict) -> str:
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
-# Provider headers that belong to one exchange (a profile's declared session header), never a credential.
+# Provider headers and body fields that belong to one exchange (a profile's declared session header/parameter), never a credential.
 SESSION_HEADERS = frozenset({'x-opencode-session'})
+SESSION_PARAMETERS = frozenset({'session_id'})
 
 
 @dataclass(frozen=True)
@@ -341,6 +342,8 @@ class ModelProfile:
     count_model_source: str | None = None
     # The gateway's per-conversation header (OpenCode: x-opencode-session); the value is the session's opaque key.
     session_header: str | None = None
+    # The gateway's per-conversation body parameter (OpenRouter: session_id); the value is the session's opaque key.
+    session_parameter: str | None = None
     # The provider-reported billing sources this profile may be charged to (OpenCode: usage.opencode.billing_source);
     # a reply billed to any other source ends the session after that one call.
     billing_sources: tuple[str, ...] | None = None
@@ -387,7 +390,9 @@ class ModelProfile:
             supported = {'reasoning', 'text', 'parallel_tool_calls', 'prompt_cache_key',
                          'service_tier', 'prompt_cache_retention'}
             if self.endpoint == 'https://openrouter.ai/api/v1':
-                supported |= {'provider', 'transforms', 'session_id'}
+                supported |= {'provider', 'transforms'}
+            if self.session_parameter:
+                supported |= {self.session_parameter}
             if set(params) - supported:
                 raise ValueError('unsupported OpenAI Responses parameter')
         if self.protocol == 'anthropic-messages' and set(params) - {
@@ -421,6 +426,10 @@ class ModelProfile:
                 self.protocol not in HTTP_API_PROTOCOLS
                 or self.session_header not in SESSION_HEADERS):
             raise ValueError('session header must be a known provider session header on an HTTP API profile')
+        if self.session_parameter is not None and (
+                self.protocol not in {'openai-chat', 'openai-responses'}
+                or self.session_parameter not in SESSION_PARAMETERS):
+            raise ValueError('session parameter must be a known provider session parameter on an OpenAI-family HTTP API profile')
         if self.billing_sources is not None:
             sources = self.billing_sources
             if (self.protocol not in HTTP_API_PROTOCOLS
@@ -786,7 +795,7 @@ class NativeModelAdapter:
                 raise ValueError("explicit named tool schema required")
         self._specs_json = encode(specs)
         identity = {"profile": asdict(profile), "system": system, "tools": specs}
-        for field_name in ('session_header', 'billing_sources'):
+        for field_name in ('session_header', 'session_parameter', 'billing_sources'):
             if getattr(profile, field_name) is None:
                 del identity['profile'][field_name]  # existing profile digests stay unchanged
         if image_media_types:
@@ -1048,13 +1057,14 @@ class NativeModelAdapter:
                     "stream": self.streaming, "messages": [{"role": "system", "content": system_text},
                         {"role": "user", "content": initial}, *history]}
             if self.streaming: wire['stream_options'] = {'include_usage':True}
-            if (self.profile.protocol in {'openai-chat', 'openai-responses'}
-                    and self.profile.endpoint.rstrip('/') == 'https://openrouter.ai/api/v1'):
+            if self.profile.session_parameter:
                 # Sticky routing starts before the first cache hit. Keep this
                 # opaque key stable across turns, compaction and session resume.
-                wire.setdefault('session_id', self._session_key(request))
-                if tools and self._argument_repair(request):
-                    wire.setdefault('parallel_tool_calls', False)
+                wire.setdefault(self.profile.session_parameter, self._session_key(request))
+            if (self.profile.protocol in {'openai-chat', 'openai-responses'}
+                    and self.profile.endpoint.rstrip('/') == 'https://openrouter.ai/api/v1'
+                    and tools and self._argument_repair(request)):
+                wire.setdefault('parallel_tool_calls', False)
             if tools and request.purpose != 'summary':
                 choice = "auto"
                 # Anthropic forbids a named tool while thinking may be active,

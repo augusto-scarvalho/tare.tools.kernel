@@ -48,6 +48,29 @@ def _inspect(executable, args, cwd, env, control, run_process, receipt, *, secon
     return raw
 
 
+def codex_transport_summary(states, effective):
+    """Map Codex HTTP vs WebSocket Responses transport flags (`responses_websockets*`) after applying feature args.
+
+    Even a `removed` feature can remain permanently enabled (`removed  true`) in newer Codex builds; surface both
+    active and removed effective states so strict guidance gates never silently cross into unverified WebSocket framing.
+    """
+    ws_flags = {}
+    for name in sorted(set(states) | set(effective)):
+        if 'websocket' not in name:
+            continue
+        if not name.startswith('responses_'):
+            continue
+        stage, enabled = effective.get(name, states[name])
+        ws_flags[name] = {'stage': stage, 'enabled': bool(enabled)}
+    ws_enabled = sorted(name for name, info in ws_flags.items() if info['enabled'])
+    return {
+        'mode': 'websocket_enabled' if ws_enabled else 'http_only',
+        'http_enforced': not ws_enabled,
+        'websocket_flags': ws_flags,
+        'enabled_websocket_flags': ws_enabled,
+    }
+
+
 def discover(executable, root, control, run_process, receipt):
     # Discovery needs no login and cannot inherit a user's feature defaults or ambient host secrets.
     from .vendor_cli_sandbox import strict_cli_env
@@ -64,6 +87,7 @@ def discover(executable, root, control, run_process, receipt):
     # Omit them, but still require their effective state to remain disabled.
     features = tuple(sorted(k for k, v in states.items() if v[0] not in {'removed', 'deprecated'}))
     effective = probe(feature_args(features))
+    receipt['codex_transport'] = codex_transport_summary(states, effective)
     # Some releases force the executor implementation on. It exposes no shell
     # when shell_tool=false and the model catalog has shell_type=disabled.
     mismatches = sorted(k for k, v in states.items() if v[0] != 'removed' and k != 'unified_exec'

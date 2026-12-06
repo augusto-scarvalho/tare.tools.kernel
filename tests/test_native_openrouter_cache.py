@@ -9,11 +9,12 @@ from compute_plane.native_usage import UsageContract, normalize_usage, reported_
 from tests.test_native_models import Client, SPECS, profile, request
 
 
-def adapter(endpoint='https://openrouter.ai/api/v1', parameters=None):
+def adapter(endpoint='https://openrouter.ai/api/v1', parameters=None, *, session_parameter='session_id'):
     client = Client([])
     client.endpoint = endpoint
     selected = replace(profile('openai-chat'), endpoint=endpoint,
-                       parameters_json=json.dumps(parameters or {}))
+                       parameters_json=json.dumps(parameters or {}),
+                       session_parameter=session_parameter)
     return NativeModelAdapter(selected, client, system='Stable', tool_specs_json=SPECS)
 
 
@@ -30,17 +31,29 @@ def test_affinity_survives_new_adapter_and_changed_suffix_but_separates_sessions
     assert adapter(parameters={'session_id': 'explicit'}).wire(req)['session_id'] == 'explicit'
 
 
-@pytest.mark.parametrize('endpoint', ['http://fixture', 'https://openrouter.ai.example/api/v1'])
-def test_affinity_is_not_added_to_other_http_providers(endpoint):
-    assert 'session_id' not in adapter(endpoint).wire(request())
+@pytest.mark.parametrize('endpoint', ['http://fixture', 'https://openrouter.ai/api/v1', 'https://openrouter.ai.example/api/v1'])
+def test_affinity_is_absent_without_declared_session_parameter(endpoint):
+    assert 'session_id' not in adapter(endpoint, session_parameter=None).wire(request())
 
 
-def responses_adapter(endpoint='https://openrouter.ai/api/v1', parameters=None):
+def test_session_parameter_validation_and_digest_compatibility():
+    base = adapter('http://fixture', session_parameter=None)
+    declared = adapter('http://fixture', session_parameter='session_id')
+    assert declared.profile_digest != base.profile_digest
+    assert declared.wire(request())['session_id'].startswith('tare-')
+    for proto, param in [('anthropic-messages', 'session_id'), ('bedrock-converse', 'session_id'),
+                         ('openai-chat', 'user'), ('openai-chat', '')]:
+        with pytest.raises(ValueError, match='session parameter'):
+            ModelProfile(proto, 'fixture', 32768, 1024, 'fixture', 'http://fixture', session_parameter=param)
+
+
+def responses_adapter(endpoint='https://openrouter.ai/api/v1', parameters=None, *, session_parameter='session_id'):
     client = Client([])
     client.endpoint = endpoint
     selected = ModelProfile('openai-responses', 'fixture', 32768, 4096,
                             'OpenRouter Responses qualification', endpoint,
-                            parameters_json=json.dumps(parameters or {}))
+                            parameters_json=json.dumps(parameters or {}),
+                            session_parameter=session_parameter)
     return NativeModelAdapter(selected, client, system='Stable', tool_specs_json=SPECS)
 
 
@@ -67,7 +80,7 @@ def test_responses_preserves_endpoint_policy_and_conversation_cache_identity():
 @pytest.mark.parametrize('field,value', [('provider', {'only': ['fixture']}), ('transforms', []), ('session_id', 'x')])
 def test_gateway_responses_parameters_are_not_admitted_elsewhere(endpoint, field, value):
     with pytest.raises(ValueError, match='unsupported OpenAI Responses parameter'):
-        responses_adapter(endpoint, {field: value})
+        responses_adapter(endpoint, {field: value}, session_parameter=None)
 
 
 CONTRACT = UsageContract('openrouter-inclusive', 'OpenRouter usage accounting; prompt includes cache reads/writes')

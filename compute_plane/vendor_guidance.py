@@ -26,8 +26,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .managed_process import run_pipe_process
 from .native_models import encode, sha
 
-# Claude Code runs this hooks module from --plugin-dir (2.1.322: `prompt.context` and `prompt.attachment`). A hook
-# that fails passes the vendor text through, so a removal is not proved per request (docs/VENDOR_GUIDANCE.md).
+# Claude Code runs this hooks module from --plugin-dir (2.1.322: `prompt.context` and `prompt.attachment`). Each hook
+# writes a small structured proof record under `guidance-proof/` (zero vendor prose/secrets) so the caller can observe
+# whether the mod ran and fail closed under `strict_vendor_guidance=True` if Claude Code silently bypassed or failed it.
 CLAUDE_MOD = '''import type { Register } from 'claude-code';
 
 // Written by tare for one call. Context blocks to leave out, and attachment type -> null (leave it out) or the
@@ -37,30 +38,51 @@ const attachments: Record<string, string | null> = __TARE_ATTACHMENTS__;
 const reading: boolean = __TARE_READING__;
 // A real reading: every piece, as sent, goes to its own file (hooks run concurrently; writes to one file interleave).
 const recording: boolean = __TARE_RECORDING__;
+const emitProof: boolean = __TARE_PROOF__;
 let pieces = 0;
+let proofSeq = 0;
 // Placeholder -> pattern whose first group is that value in the CLI's own text for the same block.
 const fill: [string, string][] = __TARE_FILL__;
 // An empty block stays empty: a mark would make Claude Code send a block it otherwise leaves out.
 const mark = (kind: string, name: string, text: string) =>
   reading && text ? `<<tare ${kind} ${name}>>${text}<</tare ${kind}>>` : text;
+const writeProof = async ($: any, row: Record<string, unknown>) => {
+  if (!emitProof) return;
+  await $.fs.write(`guidance-proof/${++proofSeq}.json`, JSON.stringify(row));
+};
 
 export const register: Register = (on) => {
   on('prompt.context', async ($, e, next) => {
-    const blocks = (await next(e)).blocks.filter((b) => !dropContext.includes(b.name));
-    if (recording) await $.fs.write(`guidance-record/${++pieces}.json`, JSON.stringify({ kind: 'context', blocks }));
-    return { blocks: blocks.map((b) => ({ ...b, text: mark('context', b.name, b.text) })) };
+    try {
+      const original = (await next(e)).blocks;
+      const dropped = original.filter((b) => dropContext.includes(b.name)).map((b) => b.name);
+      const blocks = original.filter((b) => !dropContext.includes(b.name));
+      if (recording) await $.fs.write(`guidance-record/${++pieces}.json`, JSON.stringify({ kind: 'context', blocks }));
+      await writeProof($, { kind: 'context', ok: true, dropped, seen_count: original.length });
+      return { blocks: blocks.map((b) => ({ ...b, text: mark('context', b.name, b.text) })) };
+    } catch (err) {
+      await writeProof($, { kind: 'context', ok: false, error: String(err).slice(0, 120) });
+      throw err;
+    }
   });
   on('prompt.attachment', async ($, e, next) => {
-    const own = Object.hasOwn(attachments, e.type) && attachments[e.type] === null ? null : (await next(e)).text;
-    let text = Object.hasOwn(attachments, e.type) ? attachments[e.type] : own;
-    if (text !== null && text !== own)  // the owner's text: its placeholders take the values the CLI wrote here
-      for (const [name, pattern] of fill) {
-        const found = (own ?? '').match(new RegExp(pattern));
-        if (found) text = text.split(name).join(found[1]);
-      }
-    if (recording) await $.fs.write(`guidance-record/${++pieces}.json`,
-                                    JSON.stringify({ kind: 'attachment', type: e.type, text }));
-    return { text: text === null ? null : mark('attachment', e.type, text) };
+    try {
+      const own = Object.hasOwn(attachments, e.type) && attachments[e.type] === null ? null : (await next(e)).text;
+      let text = Object.hasOwn(attachments, e.type) ? attachments[e.type] : own;
+      if (text !== null && text !== own)  // the owner's text: its placeholders take the values the CLI wrote here
+        for (const [name, pattern] of fill) {
+          const found = (own ?? '').match(new RegExp(pattern));
+          if (found) text = text.split(name).join(found[1]);
+        }
+      if (recording) await $.fs.write(`guidance-record/${++pieces}.json`,
+                                      JSON.stringify({ kind: 'attachment', type: e.type, text }));
+      const action = Object.hasOwn(attachments, e.type) ? (attachments[e.type] === null ? 'removed' : 'replaced') : 'kept';
+      await writeProof($, { kind: 'attachment', ok: true, type: e.type, action });
+      return { text: text === null ? null : mark('attachment', e.type, text) };
+    } catch (err) {
+      await writeProof($, { kind: 'attachment', ok: false, type: e.type, error: String(err).slice(0, 120) });
+      throw err;
+    }
   });
 };
 '''
@@ -179,11 +201,12 @@ def claude_env_removals(choices):
             if k in CLAUDE_ENV_REMOVALS and v is None}
 
 
-def claude_mod(root, choices, *, tag=False, record=False):
+def claude_mod(root, choices, *, tag=False, record=False, proof=None):
     """Write the mod that applies validated Claude choices to one call (for a local reading it also marks every
     block, for a real reading it records every piece as sent); returns the folder for --plugin-dir."""
     drop = sorted(k.partition(':')[2] for k in choices if k.startswith('context:'))
     attachments = {k.partition(':')[2]: v for k, v in choices.items() if k.startswith('attachment:')}
+    emit_proof = bool(choices) if proof is None else bool(proof)
     folder = root/'tare-guidance'
     (folder/'.claude-plugin').mkdir(parents=True)
     (folder/'hooks').mkdir()
@@ -195,9 +218,119 @@ def claude_mod(root, choices, *, tag=False, record=False):
     (folder/'hooks/register.ts').write_text(
         CLAUDE_MOD.replace('__TARE_DROP__', json.dumps(drop)).replace('__TARE_READING__', json.dumps(tag))
         .replace('__TARE_RECORDING__', json.dumps(record))
+        .replace('__TARE_PROOF__', json.dumps(emit_proof))
         .replace('__TARE_FILL__', json.dumps(FILL))
         .replace('__TARE_ATTACHMENTS__', json.dumps(attachments, sort_keys=True)), encoding='utf-8', newline='\n')
     return folder
+
+
+def read_claude_mod_proof(root, choices):
+    """Inspect per-hook proof records written by `tare-guidance` under `root/guidance-proof/` (zero vendor prose).
+
+    Returns {'invocations': int, 'ok': bool, 'applied': [...], 'failed': [...], 'context_hook_ran': bool}.
+    `ok` is True only when at least one hook executed, zero hooks failed, and if any `context:` choice was requested,
+    the `prompt.context` hook actually ran.
+    """
+    proof_dir = Path(root) / 'guidance-proof'
+    rows = []
+    if proof_dir.is_dir():
+        for file in sorted(proof_dir.glob('*.json'), key=lambda p: p.name):
+            try:
+                parsed = json.loads(file.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                rows.append({'kind': 'corrupt', 'ok': False, 'error': 'unreadable_proof_json'})
+                continue
+            if isinstance(parsed, dict):
+                rows.append(parsed)
+    applied = set()
+    failed = []
+    context_ran = False
+    attachment_ran = False
+    for row in rows:
+        kind = row.get('kind')
+        if row.get('ok') is not True:
+            failed.append(f"{kind}:{row.get('type') or row.get('error') or 'error'}")
+            continue
+        if kind == 'context':
+            context_ran = True
+            for name in row.get('dropped') or ():
+                if isinstance(name, str):
+                    applied.add(f'context:{name}')
+        elif kind == 'attachment':
+            attachment_ran = True
+            if row.get('action') in {'removed', 'replaced'}:
+                atype = row.get('type')
+                if isinstance(atype, str):
+                    applied.add(f'attachment:{atype}')
+    needs_context = any(k.startswith('context:') for k in (choices or {}))
+    needs_attachment = any(k.startswith('attachment:') for k in (choices or {}))
+    ok = (
+        bool(rows)
+        and not failed
+        and (not needs_context or context_ran)
+        and (not needs_attachment or attachment_ran)
+    )
+    return {
+        'invocations': len(rows),
+        'ok': ok,
+        'applied': sorted(applied),
+        'failed': sorted(failed),
+        'context_hook_ran': context_ran,
+        'attachment_hook_ran': attachment_ran,
+    }
+
+
+def verify_claude_mod_preflight(executable, choices, *, seconds=60, run_process=None, cli_version=None):
+    """Zero-token loopback preflight proving a Claude Code mod actually runs and strips chosen blocks BEFORE
+    dispatching any request to Anthropic (`strict_vendor_guidance`)."""
+    if cli_version is None:
+        version = _claude_version(executable)
+    else:
+        from .native_cli import version_tuple
+        version = cli_version
+        if version_tuple(version) < version_tuple(CLAUDE_GUIDANCE_MINIMUM):
+            raise ValueError(f'Claude Code {version} cannot be read; tare reads {CLAUDE_GUIDANCE_MINIMUM} or newer.')
+    validated = validate('cli://claude', choices)
+    env_removals = claude_env_removals(validated)
+    mod_choices = {k: v for k, v in validated.items() if k not in env_removals}
+    proof_holder = {}
+    recorded, body, root = _record_claude(
+        executable, 'claude-sonnet-5-5', validated, seconds, lambda b: b, tag=True,
+        on_before_cleanup=lambda folder: proof_holder.update(read_claude_mod_proof(folder, mod_choices)),
+        run_process=run_process,
+    )
+    empty_proof = {
+        'invocations': 0, 'ok': False, 'applied': [], 'failed': [],
+        'context_hook_ran': False, 'attachment_hook_ran': False,
+    }
+    if recorded is None:
+        return {
+            'verified': False, 'cli_version': version, 'reason': 'no_request_recorded',
+            'unremoved': sorted(k for k, v in mod_choices.items() if v is None),
+            'unapplied': sorted(mod_choices),
+            'proof': proof_holder or empty_proof,
+        }
+    items_by_id = {item['id']: item for item in claude_items(recorded, body, [root])}
+    unremoved = sorted(k for k, v in mod_choices.items() if v is None and k in items_by_id)
+    proof = proof_holder or empty_proof
+    # Every loopback-observable choice (all except real-call-only total_tokens_reminder) must be attested in proof.
+    applied_set = set(proof.get('applied') or ())
+    unapplied = sorted(k for k in mod_choices if k != 'attachment:total_tokens_reminder' and k not in applied_set)
+    verified = (not mod_choices) or (proof.get('ok') is True and not unremoved and not unapplied)
+    reason = (
+        'ok' if verified
+        else 'removed_blocks_present' if unremoved
+        else 'choices_unapplied' if unapplied
+        else 'mod_hook_unverified'
+    )
+    return {
+        'verified': verified,
+        'cli_version': version,
+        'reason': reason,
+        'unremoved': unremoved,
+        'unapplied': unapplied,
+        'proof': proof,
+    }
 
 
 def codex_switches(choices):
@@ -328,11 +461,12 @@ def _claude_version(executable):
     return version
 
 
-def _record_claude(executable, model, choices, seconds, keep, *, tag):
+def _record_claude(executable, model, choices, seconds, keep, *, tag, on_before_cleanup=None, run_process=None):
     """Start Claude Code with tare's command for `model`, pointed at a recorder on this machine (127.0.0.1) that
     refuses every request, so nothing reaches the provider and no tokens are spent. Returns (keep(first /v1/messages
     body), or None when none came; the body tare built; the call's folder, already removed)."""
     from .native_cli import claude_invocation, cli_env, cli_request
+    runner = run_pipe_process if run_process is None else run_process
     kept = []
 
     class Recorder(BaseHTTPRequestHandler):
@@ -366,8 +500,10 @@ def _record_claude(executable, model, choices, seconds, keep, *, tag):
             env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{server.server_address[1]}'
             argv, source, _ = claude_invocation(executable, root, body, env, validate('cli://claude', choices),
                                                 tag=tag)
-            run_pipe_process(argv, cwd=root, env=env, timeout=seconds, stdin=source.encode('utf-8'),
-                             max_output=4*1024*1024, on_stdout=lambda chunk: None, completed=lambda: bool(kept))
+            runner(argv, cwd=root, env=env, timeout=seconds, stdin=source.encode('utf-8'),
+                   max_output=4*1024*1024, on_stdout=lambda chunk: None, completed=lambda: bool(kept))
+            if on_before_cleanup is not None:
+                on_before_cleanup(root)
     finally:
         server.shutdown()
         server.server_close()
