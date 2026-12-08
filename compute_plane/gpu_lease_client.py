@@ -38,14 +38,34 @@ def _call(origin, path, token, body, *, method='POST', timeout=30):
         return exc.code, {}, exc.headers
 
 
-def acquire(origin, token, name, max_seconds, *, holder='', ttl=60, wait=30):
-    """{'origin', 'id', 'secret', 'fence', 'hard_until', 'ttl'}, or ReservationRefused."""
-    status, body, headers = _call(origin, '/v1/gpu/reservations', token,
-                                  {'name': name, 'holder': holder, 'max_seconds': int(max_seconds),
-                                   'ttl_seconds': int(ttl), 'wait_seconds': wait}, timeout=wait + 15)
+def _normalize_gpus(gpus):
+    if gpus is None:
+        return None
+    if isinstance(gpus, str):
+        items = [gpus.strip()]
+    elif isinstance(gpus, (list, tuple)):
+        items = [g.strip() if isinstance(g, str) else '' for g in gpus]
+    else:
+        raise ValueError('gpus must be a non-empty GPU id or sequence of GPU ids')
+    if not items or any(not item for item in items):
+        raise ValueError('gpus must be a non-empty GPU id or sequence of GPU ids')
+    return items
+
+
+def acquire(origin, token, name, max_seconds, *, holder='', ttl=60, wait=30, gpus=None):
+    """{'origin', 'id', 'secret', 'fence', 'hard_until', 'ttl'} (plus 'gpus' when returned), or ReservationRefused."""
+    payload = {'name': name, 'holder': holder, 'max_seconds': int(max_seconds),
+               'ttl_seconds': int(ttl), 'wait_seconds': wait}
+    target_gpus = _normalize_gpus(gpus)
+    if target_gpus is not None:
+        payload['gpus'] = target_gpus
+    status, body, headers = _call(origin, '/v1/gpu/reservations', token, payload, timeout=wait + 15)
     if status == 201:
-        return {'origin': origin, 'id': body['id'], 'secret': body['secret'], 'fence': body['fence'],
-                'hard_until': body.get('hard_until'), 'ttl': ttl}
+        result = {'origin': origin, 'id': body['id'], 'secret': body['secret'], 'fence': body['fence'],
+                  'hard_until': body.get('hard_until'), 'ttl': ttl}
+        if isinstance(body.get('gpus'), list):
+            result['gpus'] = list(body['gpus'])
+        return result
     after = str((headers or {}).get('Retry-After') or '').strip()
     raise ReservationRefused(status, (body.get('error') or {}).get('type') or 'refused',
                              int(after) if after.isdigit() else None)
@@ -67,10 +87,10 @@ def release(reservation, token):
 
 
 @contextlib.contextmanager
-def hold(origin, token, name, max_seconds, *, holder='', ttl=60, wait=30, on_lost=None):
+def hold(origin, token, name, max_seconds, *, holder='', ttl=60, wait=30, on_lost=None, gpus=None):
     """Reserve, renew every ttl/3 until the block ends, release. A lost reservation calls `on_lost(error)` once and
     stops renewing; the block goes on (its requests then get 503 gpu_reserved or a free GPU, like anyone's)."""
-    reservation = acquire(origin, token, name, max_seconds, holder=holder, ttl=ttl, wait=wait)
+    reservation = acquire(origin, token, name, max_seconds, holder=holder, ttl=ttl, wait=wait, gpus=gpus)
     stop, lost = threading.Event(), []
 
     def renewer():

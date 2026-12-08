@@ -74,3 +74,60 @@ def test_a_named_reservation_is_busy_for_everyone_but_its_holder_with_its_time_l
     result = gpu_availability(row, 'qwen38', now=102)
     assert result['status'] == 'BUSY' and result['reason'] == 'GPU_RESERVED' and result['immediate'] is False
     assert result['reservation'] == 'bench' and result['eta_seconds'] == 5400
+
+
+def _multi_gpu_observed(*, gpu0_held=False, gpu0_kind=None, gpu1_held=False, gpu1_kind=None,
+                        include_model_gpus=True, reservation=None, gpu1_reservation=None):
+    g0 = {'enabled': True, 'held': gpu0_held, 'owner': {'kind': gpu0_kind} if gpu0_kind else None, 'queue': []}
+    g1 = {'enabled': True, 'held': gpu1_held, 'owner': {'kind': gpu1_kind} if gpu1_kind else None, 'queue': []}
+    if gpu1_reservation is not None:
+        g1['reservation'] = gpu1_reservation
+        g1['eta_seconds'] = gpu1_reservation.get('seconds_left')
+    coord = {
+        'enabled': True, 'multi_gpu': True, 'default_gpu': 'gpu1',
+        'held': gpu1_held, 'owner': g1['owner'], 'queue': [],
+        'gpus': {'gpu0': g0, 'gpu1': g1},
+    }
+    if reservation is not None:
+        coord['reservation'] = reservation
+    val = {
+        'status': 'ok', 'role': 'qualified-model-gateway', 'current_model': 'qwen38',
+        'available_models': ['swift27b', 'qwen38', 'dual27b'],
+        'resident_slots': {'gpu0': {'model': 'swift27b', 'gpus': ['gpu0']}},
+        'gpu_coordination': coord,
+    }
+    if include_model_gpus:
+        val['model_gpus'] = {'swift27b': ['gpu0'], 'qwen38': ['gpu1'], 'dual27b': ['gpu0', 'gpu1']}
+    return {'status': 'OBSERVED', 'observed_at': 100, 'expires_at': 105, 'source': 'http://fixture/v1/fleet/status',
+            'value': val}
+
+
+def test_multi_gpu_per_gpu_reservation_leaves_disjoint_gpu_available():
+    res = {'id': 'r1', 'name': 'bench', 'holder': 'acer', 'fence': 3, 'seconds_left': 900, 'gpus': ['gpu1']}
+    row = _multi_gpu_observed(gpu1_held=True, gpu1_kind='text', reservation=res, gpu1_reservation=res)
+    swift = gpu_availability(row, 'swift27b', now=102)
+    qwen = gpu_availability(row, 'qwen38', now=102)
+    dual = gpu_availability(row, 'dual27b', now=102)
+    assert swift['status'] == 'AVAILABLE' and swift['immediate'] is True and swift['resident'] is True
+    assert qwen['status'] == 'BUSY' and qwen['reason'] == 'GPU_RESERVED' and qwen['eta_seconds'] == 900
+    assert dual['status'] == 'BUSY' and dual['reason'] == 'GPU_RESERVED' and dual['eta_seconds'] == 900
+
+
+def test_multi_gpu_rolling_upgrade_without_model_gpus_fails_safe_across_all_gpus():
+    row = _multi_gpu_observed(gpu0_held=True, gpu0_kind='image', gpu1_held=False, include_model_gpus=False)
+    # Default gpu1 is free, secondary gpu0 is held by image, and model_gpus is absent -> must fail safe as BUSY.
+    result = gpu_availability(row, 'qwen38', now=102)
+    assert result['status'] == 'BUSY' and result['reason'] == 'GPU_LEASE_HELD' and result['immediate'] is False
+
+
+def test_multi_gpu_malformed_topology_fails_closed_and_mixed_blockers_keep_max_eta():
+    malformed = _multi_gpu_observed()
+    malformed['value']['gpu_coordination']['gpus'] = None
+    assert gpu_availability(malformed, 'qwen38', now=102)['status'] == 'UNKNOWN'
+
+    mixed = _multi_gpu_observed(gpu0_held=False, gpu1_held=True, gpu1_kind='image')
+    mixed['value']['gpu_coordination']['gpus']['gpu0']['queue'] = [{'kind': 'image'}]
+    mixed['value']['gpu_coordination']['gpus']['gpu0']['eta_seconds'] = 30
+    mixed['value']['gpu_coordination']['gpus']['gpu1']['eta_seconds'] = 900
+    dual = gpu_availability(mixed, 'dual27b', now=102)
+    assert dual['status'] == 'BUSY' and dual['reason'] == 'GPU_IMAGE_WAITING' and dual['eta_seconds'] == 900

@@ -33,7 +33,10 @@ def node(refuse=None, lose_after=None):
             if refuse:
                 return self.reply(refuse[0], {'error': {'type': refuse[1]}}, [('Retry-After', '120')])
             if self.path == '/v1/gpu/reservations':
-                return self.reply(201, {'id': 'r1', 'secret': 's3cret', 'fence': 7, 'expires_at': 1, 'hard_until': 2})
+                resp = {'id': 'r1', 'secret': 's3cret', 'fence': 7, 'expires_at': 1, 'hard_until': 2}
+                if 'gpus' in body:
+                    resp['gpus'] = body['gpus']
+                return self.reply(201, resp)
             renewals = sum(1 for m, p, *_ in seen if p.endswith('/renew'))
             if self.path.endswith('/renew') and lose_after is not None and renewals > lose_after:
                 return self.reply(404, {'error': {'type': 'reservation_not_found'}})
@@ -85,3 +88,18 @@ def test_a_lost_reservation_is_reported_once_and_not_released():
             time.sleep(0.4)
         methods = [m for m, *_ in seen]
     assert len(lost) == 1 and isinstance(lost[0], client.LeaseLost) and 'DELETE' not in methods
+
+
+def test_hold_forwards_optional_gpus_and_rejects_empty_gpus():
+    with node() as (origin, seen):
+        with client.hold(origin, 'tok', 'bench', 600, holder='acer', ttl=0.5, wait=1, gpus=['gpu1']) as res:
+            assert res['gpus'] == ['gpu1']
+    assert seen[0][3]['gpus'] == ['gpu1']
+    with node() as (origin, seen2):
+        res = client.acquire(origin, 'tok', 'bench', 600, gpus='gpu0')
+        assert res['gpus'] == ['gpu0']
+    assert seen2[0][3]['gpus'] == ['gpu0']
+    with pytest.raises(ValueError):
+        client.acquire('http://127.0.0.1:1', 'tok', 'bench', 600, gpus=[])
+    with pytest.raises(ValueError):
+        client.acquire('http://127.0.0.1:1', 'tok', 'bench', 600, gpus=[''])

@@ -36,18 +36,24 @@ A holder elsewhere (a bench, a long run) can hold the node's GPU for the text mo
 time, up to 4 h (tare.tools.os `node/docs/SHARED_GPU.md`):
 
 - `POST /v1/gpu/reservations`, `Authorization: Bearer <node token>`, body `{"name", "holder", "max_seconds",
-  "ttl_seconds" (15-600), "wait_seconds" (0-120)}` → **201** `{"id", "secret", "fence", "expires_at", "hard_until"}`;
+  "ttl_seconds" (15-600), "wait_seconds" (0-120)}` (and optional `"gpus": ["gpu0", ...] | ["all"]` on multi-GPU nodes;
+  when omitted, reserves all configured GPUs on multi-GPU nodes or the sole GPU on single-GPU nodes) → **201**
+  `{"id", "secret", "fence", "expires_at", "hard_until"}` (plus `"gpus"` on multi-GPU nodes);
   **409** `gpu_reserved` (another holder) or **503** `gpu_busy` (a job kept the GPU), both with `Retry-After`;
   **401** without the token; **404** `reservations_disabled` on a node without one.
 - `POST /v1/gpu/reservations/{id}/renew` and `DELETE /v1/gpu/reservations/{id}`, body `{"secret", "fence"}`: **404**
   when it is over, **409** `stale_fence` for an old holder. Without renewal it ends after `ttl_seconds`.
-- While it lasts, requests with the secret in `X-Tare-GPU-Reservation` use the GPU; every other text or image
-  request gets **503** `gpu_reserved` with `Retry-After` = the time left. `/v1/fleet/status` shows
-  `gpu_coordination.reservation` (`id, name, holder, fence, expires_at, hard_until, seconds_left`, never the secret)
-  and `eta_seconds`.
+- While it lasts, requests with the secret in `X-Tare-GPU-Reservation` use the reserved GPU(s); every other text
+  request whose target GPU(s) overlap the reservation (or image job targeting a reserved GPU) gets **503**
+  `gpu_reserved` with `Retry-After` = the time left. Disjoint GPUs on a multi-GPU node remain free for other models.
+  `/v1/fleet/status` shows `gpu_coordination.reservation` (`id, name, holder, fence, expires_at, hard_until,
+  seconds_left`, plus `gpus` on multi-GPU nodes, never the secret) and per-GPU `gpu_coordination.gpus[id].reservation`
+  and `eta_seconds` on the reserved GPU(s).
 
-The kernel's client is `compute_plane/gpu_lease_client.py`: `hold(origin, token, name, max_seconds)` reserves,
-renews every ttl/3 in the background and releases on exit (`LeaseLost` when the node ended it, `ReservationRefused`
-when it would not reserve); `RESERVATION_HEADER` names the header. `gpu_reserved` is a busy reason like the others,
-and `model_facts.gpu_availability` reports a reservation as `BUSY` / `GPU_RESERVED` with its time left. The caller
-(the OS) decides who reserves and which requests carry the secret.
+The kernel's client is `compute_plane/gpu_lease_client.py`: `hold(origin, token, name, max_seconds, ..., gpus=None)`
+reserves, renews every ttl/3 in the background and releases on exit (`LeaseLost` when the node ended it,
+`ReservationRefused` when it would not reserve); `RESERVATION_HEADER` names the header. `gpu_reserved` is a busy
+reason like the others, and `model_facts.gpu_availability` evaluates per-model target GPUs on multi-GPU gateways
+(failing safe across all GPUs when `model_gpus` is omitted during rolling upgrades) and reports a matching
+reservation as `BUSY` / `GPU_RESERVED` with its time left. The caller (the OS) decides who reserves and which
+requests carry the secret.
